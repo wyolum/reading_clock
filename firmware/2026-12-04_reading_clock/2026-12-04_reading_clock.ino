@@ -270,19 +270,29 @@ void bigDigit(int d, int x0, int y0, int w, int h, int t) {
 // slot of the new face with the face shown before, and starts a scroll in the ones that differ. Everything
 // outside the slots (weather, AM/PM, reader number) switches at once. If the slots are not in the same
 // places as on the last draw (mode changed, 12/24 hour changed), nothing scrolls.
+// A digit that jumps by more than one (Reset on the stopwatch, a mode change) rolls through every number in
+// between, like a real odometer wheel, the shorter way around: 8 to 0 rolls up through 9, 3 to 0 rolls down
+// through 2 and 1. Five apart is a tie; it goes down to a lower number and up to a higher one. A jump is a redraw
+// that a setting or button asked for (transJump); the once-a-second tick always moves one step, so 9 to 0 on
+// a tick is one step and not a roll back through 8..1. Each extra number adds TRANS_STEP_MS to the roll.
 // One frame takes about 37 ms to send (1152 LEDs at 1 MHz), so a scroll gets about 12 frames.
 const int N_TRANS = 2;
 const char *TRANS_NAME[N_TRANS] = {"Instant", "Odometer"};
 int transMode = 0;                          // set from the saved setting by loadConfig() and /trans
 bool transDown = false;                     // true while the face counts down (Countdown mode); set by loop()
-const uint32_t TRANS_MS = 450;              // length of one scroll
+const uint32_t TRANS_MS = 450;              // length of a scroll of one step
+const uint32_t TRANS_STEP_MS = 120;         // added for each further number a jump rolls through
+bool transJump = false;                     // this redraw was asked for, not a tick; set by loop()
 const int MAX_SLOT = 6;
 struct Slot {
   int8_t x, y, w, h, gap;                   // gap: dark rows between the old digit and the new one
   bool active;
   bool down;                                // this scroll rolls downward; fixed when the scroll starts
   uint32_t t0;
-  uint16_t oldRow[TIME_H], newRow[TIME_H];  // bit w-1 is the left column
+  int8_t val;                               // the digit shown, 0 to 9; anything else is a blank or a dash
+  int8_t n;                                 // glyphs in the strip: 2 for one step
+  uint32_t dur;                             // length of this scroll, ms
+  uint16_t strip[10][TIME_H];               // the glyphs rolled through, old first, new last; bit w-1 is the left column
 };
 Slot slot[MAX_SLOT];
 int nSlot = 0;
@@ -306,27 +316,25 @@ void composeFrame(uint32_t now) {
     Slot &s = slot[k];
     if (!s.active) continue;
     uint32_t el = now - s.t0;
-    if (el >= TRANS_MS) { s.active = false; continue; }
-    int total = s.h + s.gap;
-    float f = el / (float)TRANS_MS;
+    if (el >= s.dur) { s.active = false; continue; }
+    int pitch = s.h + s.gap;                // rows from one glyph of the strip to the next
+    int total = (s.n - 1) * pitch;
+    float f = el / (float)s.dur;
     f = f * f * (3 - 2 * f);                // ease in and out
     int shift = (int)(f * total + 0.5f);
     for (int row = 0; row < s.h; row++) {
-      uint16_t bits;
-      if (s.down) {                         // old digit leaves at the bottom, new one comes in from the top
-        int src = row - shift;
-        bits = src >= 0 ? s.oldRow[src] : src + total < s.h ? s.newRow[src + total] : 0;
-      } else {
-        int src = row + shift;
-        bits = src < s.h ? s.oldRow[src] : src >= total ? s.newRow[src - total] : 0;
-      }
+      // Rolling up, the strip is stacked downward from the old glyph and moves up past the cell. Rolling
+      // down it is stacked upward and moves down, so count rows from the bottom of the cell instead.
+      int u = (s.down ? s.h - 1 - row : row) + shift;
+      int i = u / pitch, r = u % pitch;
+      uint16_t bits = r < s.h ? s.strip[i][s.down ? s.h - 1 - r : r] : 0;
       for (int col = 0; col < s.w; col++) fb[s.y + row][s.x + col] = (bits >> (s.w - 1 - col)) & 1;
     }
   }
 }
 
-// fb holds a newly drawn face; rc[n] are its slots as {x, y, w, h, gap}. Shows it, scrolling what changed.
-void faceCommit(const int8_t (*rc)[5], int n) {
+// fb holds a newly drawn face; rc[n] are its slots as {x, y, w, h, gap, digit}. Shows it, scrolling what changed.
+void faceCommit(const int8_t (*rc)[6], int n) {
   uint32_t now = millis();
   if (n > MAX_SLOT) { Serial.printf("ERROR: %d digit slots, room for %d; the extra ones do not scroll\n", n, MAX_SLOT); n = MAX_SLOT; }
   bool same = tgtValid && n == nSlot;
@@ -337,6 +345,8 @@ void faceCommit(const int8_t (*rc)[5], int n) {
     Slot &s = slot[k];
     if (!same) { s.x = rc[k][0]; s.y = rc[k][1]; s.w = rc[k][2]; s.h = rc[k][3]; s.active = false; }
     s.gap = rc[k][4];
+    int was = same ? s.val : -1;
+    s.val = rc[k][5];
     if (!same || transMode != 1) { s.active = false; continue; }
     uint16_t o[TIME_H], w[TIME_H];
     bool diff = false;
@@ -349,10 +359,32 @@ void faceCommit(const int8_t (*rc)[5], int n) {
       diff = diff || o[row] != w[row];
     }
     if (diff) {                             // this digit changed: scroll from the one shown before
-      memcpy(s.oldRow, o, sizeof(o));
-      memcpy(s.newRow, w, sizeof(w));
+      int cnt = 2;
+      bool down = transDown;
+      if (transJump && was >= 0 && was <= 9 && s.val >= 0 && s.val <= 9 && was != s.val) {
+        int up = (s.val - was + 10) % 10, dn = (was - s.val + 10) % 10;   // steps each way round the wheel
+        down = dn < up || (dn == up && s.val < was);                     // a jump: the shorter way round
+        cnt = (down ? dn : up) + 1;
+      }
+      memcpy(s.strip[0], o, sizeof(o));
+      for (int i = 1; i < cnt - 1; i++) {   // draw each number between into the cell, and read it back
+        int v = (was + (down ? -i : i) + 10) % 10;
+        for (int row = 0; row < s.h; row++) for (int col = 0; col < s.w; col++) fb[s.y + row][s.x + col] = 0;
+        if (s.h == TIME_H) bigDigit(v, s.x, s.y, TIME_W, TIME_H, TIME_T);
+        else { char c[2] = {(char)('0' + v), 0}; drawText(c, s.x, s.y, 1); }
+        for (int row = 0; row < s.h; row++) {
+          uint16_t b = 0;
+          for (int col = 0; col < s.w; col++) b = (b << 1) | (fb[s.y + row][s.x + col] ? 1 : 0);
+          s.strip[i][row] = b;
+        }
+      }
+      for (int row = 0; row < s.h; row++)   // the cell back to the new digit
+        for (int col = 0; col < s.w; col++) fb[s.y + row][s.x + col] = (w[row] >> (s.w - 1 - col)) & 1;
+      memcpy(s.strip[cnt - 1], w, sizeof(w));
+      s.n = cnt;
+      s.dur = TRANS_MS + (cnt - 2) * TRANS_STEP_MS;
       s.t0 = now;
-      s.down = transDown;
+      s.down = down;
       s.active = true;
     }
   }
@@ -438,12 +470,12 @@ void drawFace(int hh, int mm, int reader, int ss = -1, int ampm = -1) {
   int d[4] = {10, 10, 10, 10};
   if (hh >= 0) { d[0] = hh / 10; d[1] = hh % 10; d[2] = mm / 10; d[3] = mm % 10; }
   if (ampm >= 0 && hh >= 0 && hh < 10) d[0] = -1;   // 12 hour time: no leading zero
-  int8_t rc[MAX_SLOT][5];                   // the digits that may scroll, see faceCommit()
+  int8_t rc[MAX_SLOT][6];                   // the digits that may scroll, see faceCommit()
   int n = 0;
   for (int k = 0; k < 4; k++) {
     int x0 = (k / 2) * PW + (k % 2) * (TIME_W + 2);
     if (d[k] >= 0) bigDigit(d[k], x0, 0, TIME_W, TIME_H, TIME_T);
-    rc[n][0] = x0; rc[n][1] = 0; rc[n][2] = TIME_W; rc[n][3] = TIME_H; rc[n][4] = 3;
+    rc[n][0] = x0; rc[n][1] = 0; rc[n][2] = TIME_W; rc[n][3] = TIME_H; rc[n][4] = 3; rc[n][5] = d[k];
     n++;
   }
   char r[8];
@@ -457,7 +489,7 @@ void drawFace(int hh, int mm, int reader, int ss = -1, int ampm = -1) {
     int sx = PW + (2 * TIME_W + 2 - 9) / 2 - (ampm >= 0 ? 3 : 0);
     drawText(r, sx, READER_Y, 1);
     for (int k = 0; k < 2; k++) {           // the two seconds digits, after the colon and its gap
-      rc[n][0] = sx + 2 + 4 * k; rc[n][1] = READER_Y; rc[n][2] = 3; rc[n][3] = 5; rc[n][4] = 1;
+      rc[n][0] = sx + 2 + 4 * k; rc[n][1] = READER_Y; rc[n][2] = 3; rc[n][3] = 5; rc[n][4] = 1; rc[n][5] = k ? ss % 10 : ss / 10;
       n++;
     }
     if (ampm >= 0) drawText(ampm ? "PM" : "AM", DW - 7, READER_Y, 1);
@@ -1582,6 +1614,7 @@ void loop() {
   bool due = ms - lastPrint >= 1000 || lastPrint == 0;
   if (!apMode && (cfg.mode == 2 || cfg.mode == 0) && timeOk) due = lastPrint == 0 || time(nullptr) != lastSec;
   if (due) {
+    transJump = lastPrint == 0;                 // asked for by a button or setting: digits may roll several steps
     lastPrint = ms ? ms : 1;
     lastSec = time(nullptr);
     digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));

@@ -15,7 +15,8 @@ It was built for a marathon reading of *Division Street: America* by Studs Terke
 - **Clock:** time of day from NTP, 24 hour or 12 hour with AM/PM, seconds in small digits, and a small weather block (icon and temperature from [Open-Meteo](https://open-meteo.com)).
 - **Stopwatch:** counts up, survives a power cut. This is the reading timer, with the reader number beside the engraved "Now Reading:".
 - **Countdown:** to 2027-01-01 00:00 local time, then turns into the stopwatch.
-- **Web page** served by the clock: mode, reader number, digit font, digit colors, brightness with night dimming, time zone, weather.
+- **Web page** served by the clock: mode, reader number, digit font, digit colors, digit change, brightness with night dimming, time zone, weather.
+- **Digit change:** Instant, where a digit just switches, or Odometer, where each changing digit rolls into the next one: up when counting up, down in the countdown, and through every number in between, the shorter way around, when it jumps (Reset, a mode change).
 - **WiFi setup:** with no saved network the panels show two QR codes, one to join the clock's own access point and one to open its setup page.
 
 ## Files
