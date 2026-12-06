@@ -6,7 +6,9 @@ It was built for a marathon reading of *Division Street: America* by Studs Terke
 
 **Status, 2026-12-05:** one clock is built and running. The firmware and the face were written and drawn by an AI assistant (Claude) working with Justin; "I" in the source comments is the assistant.
 
-![Face mockup](images/2026-12-05_face_mockup.png)
+![The clock showing 10:40 PM, with the weather under the hours](images/2026-12-05_clock_photo.jpg)
+
+*The first build, 2026-12-05, in Clock mode: 12 hour time in the Serif font with the Spiral colors, the weather block under the hours, seconds and PM under the minutes.*
 
 ## What it does
 

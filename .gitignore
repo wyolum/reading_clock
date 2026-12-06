@@ -3,3 +3,5 @@ build_*/
 .DS_Store
 *~
 __pycache__/
+# photos straight off the phone carry its location; publish a stripped copy instead
+images/PXL_*.jpg
