@@ -260,6 +260,98 @@ void bigDigit(int d, int x0, int y0, int w, int h, int t) {
     }
 }
 
+// ---- Digit transitions (Justin, 2026-12-05) ----
+// How a digit changes, picked on the web page:
+//   0 Instant   the digit just switches
+//   1 Odometer  the old digit scrolls up and out of its cell while the new one comes up from below
+// Only digits that change move. A digit is a "slot": a rectangle of the face that drawFace() names on every
+// draw (the four time digits, and the two small seconds digits in Clock mode). faceCommit() compares each
+// slot of the new face with the face shown before, and starts a scroll in the ones that differ. Everything
+// outside the slots (weather, AM/PM, reader number) switches at once. If the slots are not in the same
+// places as on the last draw (mode changed, 12/24 hour changed), nothing scrolls.
+// One frame takes about 37 ms to send (1152 LEDs at 1 MHz), so a scroll gets about 12 frames.
+const int N_TRANS = 2;
+const char *TRANS_NAME[N_TRANS] = {"Instant", "Odometer"};
+int transMode = 0;                          // set from the saved setting by loadConfig() and /trans
+const uint32_t TRANS_MS = 450;              // length of one scroll
+const int MAX_SLOT = 6;
+struct Slot {
+  int8_t x, y, w, h, gap;                   // gap: dark rows between the old digit and the new one
+  bool active;
+  uint32_t t0;
+  uint16_t oldRow[TIME_H], newRow[TIME_H];  // bit w-1 is the left column
+};
+Slot slot[MAX_SLOT];
+int nSlot = 0;
+uint8_t tgt[DH][DW];                        // the face being moved to; fb is what is on the LEDs now
+bool tgtValid = false;
+
+void transReset() {
+  tgtValid = false;
+  for (int k = 0; k < MAX_SLOT; k++) slot[k].active = false;
+}
+
+bool transRunning() {
+  for (int k = 0; k < nSlot; k++) if (slot[k].active) return true;
+  return false;
+}
+
+// fb = the target face, with every scrolling slot drawn where it is at time now
+void composeFrame(uint32_t now) {
+  memcpy(fb, tgt, sizeof(fb));
+  for (int k = 0; k < nSlot; k++) {
+    Slot &s = slot[k];
+    if (!s.active) continue;
+    uint32_t el = now - s.t0;
+    if (el >= TRANS_MS) { s.active = false; continue; }
+    int total = s.h + s.gap;
+    float f = el / (float)TRANS_MS;
+    f = f * f * (3 - 2 * f);                // ease in and out
+    int shift = (int)(f * total + 0.5f);
+    for (int row = 0; row < s.h; row++) {
+      int src = row + shift;
+      uint16_t bits = src < s.h ? s.oldRow[src] : src >= total ? s.newRow[src - total] : 0;
+      for (int col = 0; col < s.w; col++) fb[s.y + row][s.x + col] = (bits >> (s.w - 1 - col)) & 1;
+    }
+  }
+}
+
+// fb holds a newly drawn face; rc[n] are its slots as {x, y, w, h, gap}. Shows it, scrolling what changed.
+void faceCommit(const int8_t (*rc)[5], int n) {
+  uint32_t now = millis();
+  if (n > MAX_SLOT) { Serial.printf("ERROR: %d digit slots, room for %d; the extra ones do not scroll\n", n, MAX_SLOT); n = MAX_SLOT; }
+  bool same = tgtValid && n == nSlot;
+  for (int k = 0; same && k < n; k++)
+    same = rc[k][0] == slot[k].x && rc[k][1] == slot[k].y && rc[k][2] == slot[k].w && rc[k][3] == slot[k].h;
+  nSlot = n;
+  for (int k = 0; k < n; k++) {
+    Slot &s = slot[k];
+    if (!same) { s.x = rc[k][0]; s.y = rc[k][1]; s.w = rc[k][2]; s.h = rc[k][3]; s.active = false; }
+    s.gap = rc[k][4];
+    if (!same || transMode != 1) { s.active = false; continue; }
+    uint16_t o[TIME_H], w[TIME_H];
+    bool diff = false;
+    for (int row = 0; row < s.h; row++) {
+      o[row] = w[row] = 0;
+      for (int col = 0; col < s.w; col++) {
+        o[row] = (o[row] << 1) | (tgt[s.y + row][s.x + col] ? 1 : 0);
+        w[row] = (w[row] << 1) | (fb[s.y + row][s.x + col] ? 1 : 0);
+      }
+      diff = diff || o[row] != w[row];
+    }
+    if (diff) {                             // this digit changed: scroll from the one shown before
+      memcpy(s.oldRow, o, sizeof(o));
+      memcpy(s.newRow, w, sizeof(w));
+      s.t0 = now;
+      s.active = true;
+    }
+  }
+  memcpy(tgt, fb, sizeof(fb));
+  tgtValid = true;
+  composeFrame(now);
+  showDisplay();
+}
+
 void showDisplay() {
   float t = millis() * 0.001f;
   for (int y = 0; y < DH; y++)
@@ -289,6 +381,7 @@ void showDisplay() {
 // The address to open during setup: first two numbers on the left panel, last
 // two on the right, in doubled 3 x 5 digits. Nothing crosses the gap.
 void drawAddress(IPAddress ip) {
+  transReset();
   memset(fb, 0, sizeof(fb));
   memset(fbFixed, 0, sizeof(fbFixed));
   char a[8];
@@ -305,6 +398,7 @@ void drawAddress(IPAddress ip) {
 // Left: join the access point. Right: the setup page. Replaces the address in digits, drawAddress(),
 // which is kept in case the codes do not read through the frost and the cell walls.
 void drawSetupQr() {
+  transReset();
   memset(fb, 0, sizeof(fb));
   memset(fbFixed, 0, sizeof(fbFixed));
   for (int p = 0; p < 2; p++) {
@@ -334,7 +428,14 @@ void drawFace(int hh, int mm, int reader, int ss = -1, int ampm = -1) {
   int d[4] = {10, 10, 10, 10};
   if (hh >= 0) { d[0] = hh / 10; d[1] = hh % 10; d[2] = mm / 10; d[3] = mm % 10; }
   if (ampm >= 0 && hh >= 0 && hh < 10) d[0] = -1;   // 12 hour time: no leading zero
-  for (int k = 0; k < 4; k++) if (d[k] >= 0) bigDigit(d[k], (k / 2) * PW + (k % 2) * (TIME_W + 2), 0, TIME_W, TIME_H, TIME_T);
+  int8_t rc[MAX_SLOT][5];                   // the digits that may scroll, see faceCommit()
+  int n = 0;
+  for (int k = 0; k < 4; k++) {
+    int x0 = (k / 2) * PW + (k % 2) * (TIME_W + 2);
+    if (d[k] >= 0) bigDigit(d[k], x0, 0, TIME_W, TIME_H, TIME_T);
+    rc[n][0] = x0; rc[n][1] = 0; rc[n][2] = TIME_W; rc[n][3] = TIME_H; rc[n][4] = 3;
+    n++;
+  }
   char r[8];
   if (ss < 0) {
     snprintf(r, sizeof(r), "%d", reader);
@@ -343,10 +444,15 @@ void drawFace(int hh, int mm, int reader, int ss = -1, int ampm = -1) {
     drawWeather();                            // under the hours; nothing when off or there is no fresh reading
     snprintf(r, sizeof(r), ":%02d", ss);
     // the minutes are 24 columns wide; colon, gap and two small digits are 9: 7 dark columns left, 8 right
-    drawText(r, PW + (2 * TIME_W + 2 - 9) / 2 - (ampm >= 0 ? 3 : 0), READER_Y, 1);
+    int sx = PW + (2 * TIME_W + 2 - 9) / 2 - (ampm >= 0 ? 3 : 0);
+    drawText(r, sx, READER_Y, 1);
+    for (int k = 0; k < 2; k++) {           // the two seconds digits, after the colon and its gap
+      rc[n][0] = sx + 2 + 4 * k; rc[n][1] = READER_Y; rc[n][2] = 3; rc[n][3] = 5; rc[n][4] = 1;
+      n++;
+    }
     if (ampm >= 0) drawText(ampm ? "PM" : "AM", DW - 7, READER_Y, 1);
   }
-  showDisplay();
+  faceCommit(rc, n);
 }
 
 const char *HOST_NAME = "readingclock";
@@ -398,6 +504,8 @@ struct Config {
   int16_t wxLat100, wxLon100;               // manual place, hundredths of a degree
   uint8_t hour12;                           // 1: Clock mode shows 12 hour time with AM/PM. Added 2026-12-05 at the end
                                             // without a new MAGIC; anything but 1 (never written) reads as 0, 24 hour
+  uint8_t trans;                            // digit transition, index into TRANS_NAME. Added 2026-12-05 the same way;
+                                            // out of range (never written) reads as 0, Instant
 };
 static_assert(sizeof(Config) <= 256, "Config must fit the 256 bytes given to EEPROM.begin()");
 const uint8_t DIM_MAGIC = 0xD1;
@@ -486,6 +594,8 @@ void loadConfig() {
   if (cfg.swStopped != 1) cfg.swStopped = 0;
   if (cfg.font >= N_FONT) cfg.font = 0;
   if (cfg.hour12 != 1) cfg.hour12 = 0;
+  if (cfg.trans >= N_TRANS) cfg.trans = 0;
+  transMode = cfg.trans;
   if (cfg.solMagic != SOL_MAGIC) {            // never picked: white
     cfg.solMagic = SOL_MAGIC;
     cfg.solR = cfg.solG = cfg.solB = 255;
@@ -762,6 +872,9 @@ void handleReaderPage() {
        " placeholder='Go to number'><button>Set</button></form>";
   s += "<h3>Mode</h3><div class=row>" + button("/mode", "m", "0", "Clock", cfg.mode == 0) +
        button("/mode", "m", "1", "Stopwatch", cfg.mode == 1) + button("/mode", "m", "2", "Countdown", cfg.mode == 2) + "</div>";
+  s += "<h3>Digit change</h3><div class=row>";
+  for (int k = 0; k < N_TRANS; k++) s += button("/trans", "t", String(k), TRANS_NAME[k], cfg.trans == k);
+  s += "</div>";
   s += String("<h3>Clock hours</h3><div class=row>") + button("/hours", "h", "24", "24 hour", cfg.hour12 == 0) +
        button("/hours", "h", "12", "12 hour, AM/PM", cfg.hour12 == 1) + "</div>";
   // a list that sends itself when changed (Justin asked for a dropdown in place of buttons, 2026-12-05)
@@ -953,6 +1066,20 @@ void handleFont() {
   saveConfig();
   lastPrint = 0;
   Serial.printf("digit font %d %s\n", n, FONT_NAME[n]);
+  redirectHome();
+}
+
+void handleTrans() {
+  String v = server.arg("t");
+  int n = v.toInt();
+  if (v.length() != 1 || !isDigit(v[0]) || n >= N_TRANS) {
+    server.send(400, "text/plain", "ERROR: t must be a number from 0 to " + String(N_TRANS - 1) + "; nothing changed");
+    return;
+  }
+  cfg.trans = transMode = n;
+  saveConfig();
+  lastPrint = 0;
+  Serial.printf("digit transition %d %s\n", n, TRANS_NAME[n]);
   redirectHome();
 }
 
@@ -1322,6 +1449,7 @@ void startClock() {
   server.on("/tz", HTTP_POST, handleZone);
   server.on("/wx", HTTP_POST, handleWx);
   server.on("/hours", HTTP_POST, handleHours);
+  server.on("/trans", HTTP_POST, handleTrans);
   server.begin();
   MDNS.addService("http", "tcp", 80);
   Serial.printf("reader page at http://%s.local or http://%s\n", HOST_NAME, WiFi.localIP().toString().c_str());
@@ -1425,6 +1553,13 @@ void loop() {
     lastPrint = 0;
   }
   static uint32_t lastFrame = 0;
+  static bool scrolling = false;
+  if (scrolling || transRunning()) {          // a digit is scrolling: frames as fast as they can be sent
+    composeFrame(millis());                   // the pass after the last scroll ends draws the finished face
+    showDisplay();
+    lastFrame = ms;
+    scrolling = transRunning();
+  }
   if (bgActive && lastPrint != 0 && ms - lastFrame >= BG_FRAME_MS) {   // keep the pattern moving between the 1 s updates
     lastFrame = ms;
     showDisplay();
