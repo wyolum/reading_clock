@@ -1,0 +1,50 @@
+# Reading clock
+
+A large clock and reading timer: two 3 x 3 panels of [ULTiM8x8](https://github.com/wyolum/ultim8x8) LED tiles side by side, 48 x 24 pixels, behind a laser-engraved acrylic face. Each panel is one [ULTiM8x8 carrier board](https://github.com/wyolum/ultim8x8_carrier); a Raspberry Pi Pico 2 W on the first one drives both.
+
+It was built for a marathon reading of *Division Street: America* by Studs Terkel that starts at midnight on Jan 1, 2027: it counts down to midnight, then times the reading and shows the number of the current reader.
+
+**Status, 2026-12-05:** one clock is built and running. The firmware and the face were written and drawn by an AI assistant (Claude) working with Justin; "I" in the source comments is the assistant.
+
+![Face mockup](images/2026-12-05_face_mockup.png)
+
+## What it does
+
+- **Clock:** time of day from NTP, 24 hour or 12 hour with AM/PM, seconds in small digits, and a small weather block (icon and temperature from [Open-Meteo](https://open-meteo.com)).
+- **Stopwatch:** counts up, survives a power cut. This is the reading timer, with the reader number beside the engraved "Now Reading:".
+- **Countdown:** to 2027-01-01 00:00 local time, then turns into the stopwatch.
+- **Web page** served by the clock: mode, reader number, digit font, digit colors, brightness with night dimming, time zone, weather.
+- **WiFi setup:** with no saved network the panels show two QR codes, one to join the clock's own access point and one to open its setup page.
+
+## Files
+
+| Folder | What is in it |
+|---|---|
+| `firmware/2026-12-04_reading_clock/` | The Arduino sketch (arduino-pico core, board `rp2040:rp2040:rpipico2w`) and its generated headers |
+| `firmware/*.py` | The scripts that write those headers: digit fonts, the time zone map, the setup QR codes |
+| `firmware/2026-12-05_rgb_test/`, `firmware/2026-12-05_rainbow_test/` | Test patterns for a newly built panel |
+| `cut/` | Laser files for the 6 mm clear acrylic face (engraved on the back, so mirrored) and its settings coupons |
+| `scad/` | The face builder and the OpenSCAD model of the stack |
+| `stl/` | Printed cell dividers, and the wall hanger from the WyoBean clock in the ultim8x8 repo |
+| `images/` | Mockups, previews and the scripts that draw them |
+
+## Build
+
+```
+arduino-cli compile -b rp2040:rp2040:rpipico2w firmware/2026-12-04_reading_clock
+arduino-cli upload -p <port> -b rp2040:rp2040:rpipico2w firmware/2026-12-04_reading_clock
+```
+
+Wiring: GP26 is the APA102 clock and GP27 the data, as on the carrier board. The second panel's first tile takes its clock and data from the first panel's last tile; 5 V and GND are tied across the gap.
+
+## Things to know
+
+- The two OpenSCAD files in `scad/` and `2026-12-04_build_clock_viewer.py` use light box model files that are not in this repo, so they do not build from a fresh clone. The STL in `stl/` and the pictures in `images/` are their output.
+- The Serif and Round digit fonts are 11 x 17 pixel drawings made from the Times New Roman Bold and Arial Rounded Bold fonts installed with macOS; `firmware/2026-12-05_build_digit_fonts.py` needs those font files to run.
+- The time zone map is Natural Earth 110m land data (public domain).
+- In Auto, the UTC offset and the place for the weather come from a WyoLum web service that looks them up from the network's public address. The place is then sent to Open-Meteo, rounded to two decimals, every 20 minutes while the weather block is on.
+- Nothing here has been run for long: the first full build was on 2026-12-05.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

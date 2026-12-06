@@ -1,0 +1,10 @@
+// Written by 2026-12-05_build_setup_qr.py. Do not edit by hand.
+const char *AP_NAME = "RdgClock";         // also inside QR_JOIN: change it in the script, not here
+const int QR_N = 21;                       // modules per side
+// One row per uint32_t, bit 20 is the left column, 1 = dark module.
+const uint32_t QR_JOIN[QR_N] = {  // WIFI:S:RdgClock;;
+  0x1FCE7F, 0x105541, 0x174A5D, 0x17545D, 0x174C5D, 0x105741, 0x1FD57F, 0x000A00, 0x1F79AA, 0x06A800, 0x0F734E, 0x1632BF, 0x045676, 0x00109E, 0x1FDB22, 0x10499E, 0x175A64, 0x175882, 0x1757CC, 0x105EB4, 0x1FDD3A
+};
+const uint32_t QR_PAGE[QR_N] = {  // HTTP://192.168.42.1
+  0x1FDF7F, 0x105B41, 0x174E5D, 0x174B5D, 0x17535D, 0x105441, 0x1FD57F, 0x001C00, 0x1CDFF3, 0x1618D5, 0x13D1CA, 0x12B4BA, 0x0DF79B, 0x001CAB, 0x1FCDE6, 0x1058AE, 0x174272, 0x174444, 0x175327, 0x10534D, 0x1FD303
+};
