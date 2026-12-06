@@ -263,7 +263,8 @@ void bigDigit(int d, int x0, int y0, int w, int h, int t) {
 // ---- Digit transitions (Justin, 2026-12-05) ----
 // How a digit changes, picked on the web page:
 //   0 Instant   the digit just switches
-//   1 Odometer  the old digit scrolls up and out of its cell while the new one comes up from below
+//   1 Odometer  the old digit scrolls up and out of its cell while the new one comes up from below.
+//               In Countdown mode the digits count down, so they roll the other way: out the bottom, in from the top
 // Only digits that change move. A digit is a "slot": a rectangle of the face that drawFace() names on every
 // draw (the four time digits, and the two small seconds digits in Clock mode). faceCommit() compares each
 // slot of the new face with the face shown before, and starts a scroll in the ones that differ. Everything
@@ -273,11 +274,13 @@ void bigDigit(int d, int x0, int y0, int w, int h, int t) {
 const int N_TRANS = 2;
 const char *TRANS_NAME[N_TRANS] = {"Instant", "Odometer"};
 int transMode = 0;                          // set from the saved setting by loadConfig() and /trans
+bool transDown = false;                     // true while the face counts down (Countdown mode); set by loop()
 const uint32_t TRANS_MS = 450;              // length of one scroll
 const int MAX_SLOT = 6;
 struct Slot {
   int8_t x, y, w, h, gap;                   // gap: dark rows between the old digit and the new one
   bool active;
+  bool down;                                // this scroll rolls downward; fixed when the scroll starts
   uint32_t t0;
   uint16_t oldRow[TIME_H], newRow[TIME_H];  // bit w-1 is the left column
 };
@@ -309,8 +312,14 @@ void composeFrame(uint32_t now) {
     f = f * f * (3 - 2 * f);                // ease in and out
     int shift = (int)(f * total + 0.5f);
     for (int row = 0; row < s.h; row++) {
-      int src = row + shift;
-      uint16_t bits = src < s.h ? s.oldRow[src] : src >= total ? s.newRow[src - total] : 0;
+      uint16_t bits;
+      if (s.down) {                         // old digit leaves at the bottom, new one comes in from the top
+        int src = row - shift;
+        bits = src >= 0 ? s.oldRow[src] : src + total < s.h ? s.newRow[src + total] : 0;
+      } else {
+        int src = row + shift;
+        bits = src < s.h ? s.oldRow[src] : src >= total ? s.newRow[src - total] : 0;
+      }
       for (int col = 0; col < s.w; col++) fb[s.y + row][s.x + col] = (bits >> (s.w - 1 - col)) & 1;
     }
   }
@@ -343,6 +352,7 @@ void faceCommit(const int8_t (*rc)[5], int n) {
       memcpy(s.oldRow, o, sizeof(o));
       memcpy(s.newRow, w, sizeof(w));
       s.t0 = now;
+      s.down = transDown;
       s.active = true;
     }
   }
@@ -1552,6 +1562,7 @@ void loop() {
     scale = levelToScale(level);
     lastPrint = 0;
   }
+  transDown = cfg.mode == 2;                  // countdown digits roll down, see "Digit transitions"
   static uint32_t lastFrame = 0;
   static bool scrolling = false;
   if (scrolling || transRunning()) {          // a digit is scrolling: frames as fast as they can be sent
