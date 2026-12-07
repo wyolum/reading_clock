@@ -14,10 +14,14 @@ It was built for a marathon reading of *Division Street: America* by Studs Terke
 
 - **Clock:** time of day from NTP, 24 hour or 12 hour with AM/PM, seconds in small digits, and a small weather block (icon and temperature from [Open-Meteo](https://open-meteo.com)).
 - **Stopwatch:** counts up, survives a power cut. This is the reading timer, with the reader number beside the engraved "Now Reading:".
-- **Countdown:** first to midnight, Jan 1, 2027, Chicago time. From midnight to 12:30 AM it flashes 2027 over a sparkling bottom band. Then it counts down the last 30 minutes to the reading at 01:00 Chicago time (07:00 UTC) and turns into the stopwatch.
-- **Web page** served by the clock: mode, reader number, digit font, digit colors, digit change, brightness with night dimming, time zone, weather.
+- **Countdown:** first to midnight, Jan 1, 2027, Chicago time. From midnight to 12:30 AM it shows 2027, flashing for the first minute, over a sparkling bottom band. Then it counts down the last 30 minutes to the reading at 01:00 Chicago time (07:00 UTC) and turns into the stopwatch.
+- **Web page** served by the clock: a live, pixel for pixel picture of the display (below), mode, reader number, digit font, digit colors, digit change, brightness with night dimming, time zone, weather.
 - **Digit change:** Instant, where a digit just switches, or Odometer, where each changing digit rolls into the next one: up when counting up, down in the countdown, and through every number in between, the shorter way around, when it jumps (Reset, a mode change).
 - **WiFi setup:** with no saved network the panels show two QR codes, one to join the clock's own access point and one to open its setup page.
+
+![The top of the clock's web page: the 48 x 24 display drawn dot for dot, showing 7:22 AM with the weather](images/2026-12-07_web_page_pixel_display.png)
+
+*The top of the clock's web page, 2026-12-07: the page draws every LED as a dot, in the clock's own colors, and follows the display several times a second. Here Clock mode at 7:22 AM, the seconds caught mid-roll. Off LEDs are drawn white, like the clock's face.*
 
 ## Files
 
