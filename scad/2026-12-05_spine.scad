@@ -16,15 +16,19 @@
 //
 // Clearances, all from keeping the bar within 13 of the seam:
 //   tile screw heads   nearest column 20.18 from the seam, head edge 17.2
-//   hangers            WyoBean pattern on a tile's holes; on a tile next to the
-//                      seam the hanger's edge is 16.37 from the seam
+//   hangers            WyoBean pattern on a tile's holes, on the two top corner
+//                      tiles (Justin, 2026-12-07). Even on a tile next to the
+//                      seam the hanger's edge would be 16.37 from the seam.
 //   Pico               at a board's outer edge on the board that has one. The
 //                      other board has the empty Pico footprint 13.5 from the
 //                      seam, so even a Pico fitted there is cleared.
 //   supply parts       J2, F1, C1, D4 are at each board's center, 85 away
 //   wires across seam  tunnels under the bar at every tile hole row
-//   wall               the hangers stand 8.0 off the board, so the bar is 8.0
-//                      tall at most and never touches the wall first
+//   wall               the bar itself is 8.0 tall. A foot at each end (added
+//                      2026-12-07) stands FOOT_H = 22 off the board, the same as
+//                      the jack bracket and the standoff hangers, so the seam
+//                      rests on the wall too. The end screws go down through
+//                      the feet: their counterbores are 19.5 deep.
 //
 // Print: as modeled, board side on the bed, so the layers run along its
 // length. No supports: the tunnel roofs are 45 degree chamfers with a 6 mm
@@ -34,6 +38,7 @@
 // Picture: openscad -o out.png -D 'part="assembly"' 2026-12-05_spine.scad
 // ============================================================================
 part = "spine";                 // spine | assembly
+use <2026-12-07_corner_foot.scad>
 
 // the boards, from the carrier's build script
 BOARD   = 208;
@@ -62,10 +67,14 @@ TUNNEL_Y = [for (r = [-1, 0, 1], o = [-HOLE_OUT, -HOLE_IN, HOLE_IN, HOLE_OUT])
 TUNNEL_W = 9;                   // along the bar
 TUNNEL_H = 3.0;                 // leaves a 1.5 roof
 TUNNEL_CH = 1.5;                // 45 degree chamfer at the roof corners
+FOOT_H  = 22;                   // feet at both ends: jack bracket TAB_H, and the standoff hanger's wall face
+FOOT_L  = 14;                   // along the bar, from the end: stops 0.7 short of the nearest tunnel
 END_CH  = 2;                    // chamfer on the bar's four vertical corners
 eps = 0.01;
 
-assert(DECK_T + RIB_H <= 8.0, "taller than the hangers (8.0): it would touch the wall first");
+assert(DECK_T + RIB_H <= FOOT_H, "bar taller than its feet");
+assert(LEN / 2 - FOOT_L >= max(TUNNEL_Y) + TUNNEL_W / 2, "foot runs over a wire tunnel");
+assert(LEN / 2 - ROD_C - HEAD_D / 2 >= 1.5, "end wall beside the counterbore under 1.5");
 assert(SEAM_X + HEAD_D / 2 <= HALF_W - EDGE_RIB_W + eps, "counterbore runs into the edge rib");
 assert(SEAM_X - HEAD_D / 2 >= MID_RIB_W / 2 - eps, "counterbore runs into the middle rib");
 
@@ -94,11 +103,17 @@ module spine() {
                         cube([EDGE_RIB_W, LEN, DECK_T + RIB_H]);
                 }
             }
+            // a foot at each end, full width, up to the wall
+            intersection() {
+                linear_extrude(FOOT_H) outline();
+                for (s = [-1, 1]) translate([-HALF_W, s * (LEN / 2 - FOOT_L / 2) - FOOT_L / 2, 0])
+                    cube([2 * HALF_W, FOOT_L, FOOT_H]);
+            }
         }
         for (y = TUNNEL_Y) tunnel(y);
         for (s = [-1, 1], y = SCREW_Y) translate([s * SEAM_X, y, 0]) {
             translate([0, 0, -eps]) cylinder(d = SCREW_D, h = DECK_T + 2 * eps, $fn = 32);
-            translate([0, 0, FLOOR_T]) cylinder(d = HEAD_D, h = DECK_T + RIB_H, $fn = 48);
+            translate([0, 0, FLOOR_T]) cylinder(d = HEAD_D, h = FOOT_H, $fn = 48);
         }
     }
 }
@@ -124,7 +139,7 @@ module pico(cx, fitted) {
 }
 // a hanger on the tile at column c, row r of the board centered at cx
 module hanger(cx, c, r) {
-    color([0.85, 0.45, 0.1]) translate([cx + c * TILE, r * TILE + HOLE_IN, 0]) import("../stl/wyobean_hanger.stl");
+    color([0.85, 0.45, 0.1]) translate([cx + c * TILE, r * TILE + HOLE_IN, 0]) import("../stl/wyobean_hanger_standoff.stl");
 }
 
 if (part == "spine") spine();
@@ -132,11 +147,14 @@ else if (part == "assembly") {
     for (cx = [-BOARD / 2, BOARD / 2]) board(cx);
     pico(BOARD / 2, true);                  // the Pico, at the outer edge of the first board
     pico(-BOARD / 2, false);                // the other board's empty Pico footprint, beside the seam
-    for (s = [-1, 1]) hanger(s * BOARD / 2, -s, 1);     // example: hangers on the two top tiles next to the seam
+    for (s = [-1, 1]) hanger(s * BOARD / 2, s, 1);      // hangers on the two top corner tiles
     color([0.95, 0.95, 0.92]) spine();
+    // bottom outer corners: the jack bracket on the right, by the Pico, and the corner foot (its mirror, no hole) on the left
+    color([0.3, 0.5, 0.85]) translate([BOARD / 2, 0, 0]) mirror([1, 0, 0]) foot_shape(true);
+    color([0.95, 0.95, 0.92]) translate([-BOARD / 2, 0, 0]) corner_foot();
     // example wires across the seam at one tile row: 5V and GND
     color([0.8, 0.1, 0.1]) translate([-20.18, HOLE_OUT, 1.2]) rotate([0, 90, 0]) cylinder(d = 2.2, h = 40.36, $fn = 16);
     color([0.1, 0.1, 0.1]) translate([-20.18, -HOLE_OUT, 1.2]) rotate([0, 90, 0]) cylinder(d = 2.2, h = 40.36, $fn = 16);
 } else assert(false, str("unknown part: ", part));
 
-echo(str("spine ", 2 * HALF_W, " x ", LEN, " x ", DECK_T + RIB_H, " mm; tunnels at y = ", TUNNEL_Y));
+echo(str("spine ", 2 * HALF_W, " x ", LEN, " x ", DECK_T + RIB_H, " mm, feet to ", FOOT_H, "; tunnels at y = ", TUNNEL_Y));

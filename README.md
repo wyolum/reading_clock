@@ -2,7 +2,7 @@
 
 A large clock and reading timer: two 3 x 3 panels of [ULTiM8x8](https://github.com/wyolum/ultim8x8) LED tiles side by side, 48 x 24 pixels, behind a laser-engraved acrylic face. Each panel is one [ULTiM8x8 carrier board](https://github.com/wyolum/ultim8x8_carrier); a Raspberry Pi Pico 2 W on the first one drives both.
 
-It was built for a marathon reading of *Division Street: America* by Studs Terkel that starts at midnight on Jan 1, 2027: it counts down to midnight, then times the reading and shows the number of the current reader.
+It was built for a marathon reading of *Division Street: America* by Studs Terkel that starts at 1:00 AM Chicago time on Jan 1, 2027: it counts down to that moment, then times the reading and shows the number of the current reader.
 
 **Status, 2026-12-05:** one clock is built and running. The firmware and the face were written and drawn by an AI assistant (Claude) working with Justin; "I" in the source comments is the assistant.
 
@@ -14,7 +14,7 @@ It was built for a marathon reading of *Division Street: America* by Studs Terke
 
 - **Clock:** time of day from NTP, 24 hour or 12 hour with AM/PM, seconds in small digits, and a small weather block (icon and temperature from [Open-Meteo](https://open-meteo.com)).
 - **Stopwatch:** counts up, survives a power cut. This is the reading timer, with the reader number beside the engraved "Now Reading:".
-- **Countdown:** to 2027-01-01 00:00 local time, then turns into the stopwatch.
+- **Countdown:** first to midnight, Jan 1, 2027, Chicago time. From midnight to 12:30 AM it flashes 2027 over a sparkling bottom band. Then it counts down the last 30 minutes to the reading at 01:00 Chicago time (07:00 UTC) and turns into the stopwatch.
 - **Web page** served by the clock: mode, reader number, digit font, digit colors, digit change, brightness with night dimming, time zone, weather.
 - **Digit change:** Instant, where a digit just switches, or Odometer, where each changing digit rolls into the next one: up when counting up, down in the countdown, and through every number in between, the shorter way around, when it jumps (Reset, a mode change).
 - **WiFi setup:** with no saved network the panels show two QR codes, one to join the clock's own access point and one to open its setup page.

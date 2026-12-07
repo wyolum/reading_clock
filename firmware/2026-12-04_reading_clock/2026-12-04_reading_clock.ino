@@ -31,13 +31,15 @@
 //        - reader number: + and - buttons and a text box
 //        - mode: Clock (time of day), Stopwatch (counted up: minutes and seconds
 //          for the first hour, hours and minutes after that), or Countdown
-//          (Justin, 2026-12-05): the time left until 2027-01-01 00:00 in the
-//          clock's own time zone, as days and hours while a day or more is
+//          (Justin, 2026-12-05): the time left until the reading starts,
+//          2027-01-01 01:00 Chicago time (UTC-06:00), a fixed moment that does
+//          not move with the clock's time zone setting (Justin, 2026-12-07;
+//          it was midnight local before), as days and hours while a day or more is
 //          left, hours and minutes inside the last day, minutes and seconds
 //          inside the last hour. At zero it switches itself to Stopwatch,
 //          reset and running from that moment: the reading timer. Picked
 //          after that moment, it does the same at once, so a power cut over
-//          midnight still ends in a timer counted from midnight.
+//          the start still ends in a timer counted from the start.
 //        - stopwatch: Start, Pause, Stop and Reset, on the page only in Stopwatch
 //          mode, under the time (Justin, 2026-12-05). Start also switches the
 //          display to Stopwatch mode, for a Start sent from a page left open
@@ -89,7 +91,8 @@
 #include <time.h>
 #include <SPI.h>
 #include "digit_fonts.h"                    // DIGIT_FONT, from 2026-12-05_build_digit_fonts.py
-#include "qr_setup.h"                       // AP_NAME, QR_JOIN, QR_PAGE, from 2026-12-05_build_setup_qr.py
+#include "qr_setup.h"
+#include "qr_encode.h"                       // AP_NAME, QR_JOIN, QR_PAGE, from 2026-12-05_build_setup_qr.py
 #include "world_map.h"                      // WORLD_PATH, from 2026-12-04_build_world_map.py
 
 // ---------- display ----------
@@ -208,6 +211,12 @@ void buildMap() {
 // Pixels with a color of their own, whatever the digit color setting says: 0 none (the digit color), else an
 // index into FIXED_COLOR. Used by the weather block's icon. Cleared with fb.
 uint8_t fbFixed[DH][DW];
+// New Year celebration (see drawCeleb): the rows from READER_Y down sparkle, each pixel with its own color,
+// marked 255 in fbFixed. celebOn is true while the celebration is on the display; set by loop().
+const int DZ_ROWS = DH - READER_Y;
+uint8_t dz[DZ_ROWS][DW][3];
+bool celebOn = false;
+bool celebFlash = false;                    // the digits flash (its first minute); steady after. Set by loop()
 const uint8_t FIXED_COLOR[][3] = {{0, 0, 0}, {255, 180, 0}, {150, 190, 255}, {40, 110, 255}, {255, 255, 255}};   // -, sun or moon or bolt, cloud, rain, snow
 
 void dot(int x, int y) {
@@ -275,13 +284,16 @@ void bigDigit(int d, int x0, int y0, int w, int h, int t) {
 // through 2 and 1. Five apart is a tie; it goes down to a lower number and up to a higher one. A jump is a redraw
 // that a setting or button asked for (transJump); the once-a-second tick always moves one step, so 9 to 0 on
 // a tick is one step and not a roll back through 8..1. Each extra number adds TRANS_STEP_MS to the roll.
-// One frame takes about 37 ms to send (1152 LEDs at 1 MHz), so a scroll gets about 12 frames.
+// One frame takes about 37 ms to send (1152 LEDs at 1 MHz), so an 800 ms scroll gets about 21 frames.
 const int N_TRANS = 2;
 const char *TRANS_NAME[N_TRANS] = {"Instant", "Odometer"};
 int transMode = 0;                          // set from the saved setting by loadConfig() and /trans
 bool transDown = false;                     // true while the face counts down (Countdown mode); set by loop()
-const uint32_t TRANS_MS = 450;              // length of a scroll of one step
-const uint32_t TRANS_STEP_MS = 120;         // added for each further number a jump rolls through
+// Slowed 2026-12-06 from 450 and 120 (Justin): the page's picture of the display gets about 9 frames a
+// second and could not follow a 450 ms scroll. 800 ms is about 7 of its frames, and still ends before the
+// next second's tick.
+const uint32_t TRANS_MS = 800;              // length of a scroll of one step
+const uint32_t TRANS_STEP_MS = 200;         // added for each further number a jump rolls through
 bool transJump = false;                     // this redraw was asked for, not a tick; set by loop()
 const int MAX_SLOT = 6;
 struct Slot {
@@ -298,15 +310,26 @@ Slot slot[MAX_SLOT];
 int nSlot = 0;
 uint8_t tgt[DH][DW];                        // the face being moved to; fb is what is on the LEDs now
 bool tgtValid = false;
+// The band under the time digits (rows READER_Y down: reader number, or weather, seconds and AM/PM). When the
+// mode changes to or from Clock the band's whole content changes, so the old content slides down out of the
+// bottom and the new slides up in from the bottom, half of TRANS_MS each (Justin, 2026-12-07).
+uint8_t tgtFixed[DH][DW];                   // fbFixed of the face being moved to
+struct Band {
+  bool active;
+  uint32_t t0;
+  uint8_t o[DZ_ROWS][DW], of[DZ_ROWS][DW];  // the old content and its fixed colors
+  uint8_t w[DZ_ROWS][DW], wf[DZ_ROWS][DW];  // the new
+} band;
 
 void transReset() {
   tgtValid = false;
+  band.active = false;
   for (int k = 0; k < MAX_SLOT; k++) slot[k].active = false;
 }
 
 bool transRunning() {
   for (int k = 0; k < nSlot; k++) if (slot[k].active) return true;
-  return false;
+  return band.active;
 }
 
 // fb = the target face, with every scrolling slot drawn where it is at time now
@@ -331,18 +354,44 @@ void composeFrame(uint32_t now) {
       for (int col = 0; col < s.w; col++) fb[s.y + row][s.x + col] = (bits >> (s.w - 1 - col)) & 1;
     }
   }
+  if (band.active) {
+    uint32_t el = now - band.t0, half = TRANS_MS / 2;
+    bool done = el >= TRANS_MS, out = el < half;
+    // rows the content is pushed down by: 0 to DZ_ROWS going out, DZ_ROWS back to 0 coming in
+    int shift = done ? 0 : out ? (int)(el * DZ_ROWS / half) : DZ_ROWS - (int)((el - half) * DZ_ROWS / half);
+    for (int r = 0; r < DZ_ROWS; r++)
+      for (int x = 0; x < DW; x++) {
+        int j = r - shift;
+        fb[READER_Y + r][x] = j < 0 ? 0 : out ? band.o[j][x] : band.w[j][x];
+        fbFixed[READER_Y + r][x] = j < 0 ? 0 : out ? band.of[j][x] : band.wf[j][x];
+      }
+    if (done) band.active = false;
+  }
 }
 
 // fb holds a newly drawn face; rc[n] are its slots as {x, y, w, h, gap, digit}. Shows it, scrolling what changed.
 void faceCommit(const int8_t (*rc)[6], int n) {
   uint32_t now = millis();
   if (n > MAX_SLOT) { Serial.printf("ERROR: %d digit slots, room for %d; the extra ones do not scroll\n", n, MAX_SLOT); n = MAX_SLOT; }
-  bool same = tgtValid && n == nSlot;
-  for (int k = 0; same && k < n; k++)
-    same = rc[k][0] == slot[k].x && rc[k][1] == slot[k].y && rc[k][2] == slot[k].w && rc[k][3] == slot[k].h;
+  int nWas = tgtValid ? nSlot : 0;
+  // the number of slots changes only between Clock (six) and the other modes (four): slide the band
+  if (tgtValid && transMode == 1 && n != nSlot) {
+    memcpy(band.o, tgt[READER_Y], sizeof(band.o));
+    memcpy(band.of, tgtFixed[READER_Y], sizeof(band.of));
+    band.t0 = now;
+    band.active = true;
+  }
+  if (band.active) {                          // also on a tick while it slides, so it ends on the current seconds
+    memcpy(band.w, fb[READER_Y], sizeof(band.w));
+    memcpy(band.wf, fbFixed[READER_Y], sizeof(band.wf));
+  }
   nSlot = n;
   for (int k = 0; k < n; k++) {
     Slot &s = slot[k];
+    // A slot scrolls when the face before had the same slot in the same place. Judged slot by slot, so the
+    // four time digits still roll when the mode changes to or from Clock, whose face adds the two seconds
+    // digits (Justin, 2026-12-07, provisionally).
+    bool same = k < nWas && rc[k][0] == s.x && rc[k][1] == s.y && rc[k][2] == s.w && rc[k][3] == s.h;
     if (!same) { s.x = rc[k][0]; s.y = rc[k][1]; s.w = rc[k][2]; s.h = rc[k][3]; s.active = false; }
     s.gap = rc[k][4];
     int was = same ? s.val : -1;
@@ -389,9 +438,22 @@ void faceCommit(const int8_t (*rc)[6], int n) {
     }
   }
   memcpy(tgt, fb, sizeof(fb));
+  memcpy(tgtFixed, fbFixed, sizeof(fbFixed));
   tgtValid = true;
   composeFrame(now);
   showDisplay();
+}
+
+// The color of pixel (x, y) at time t, at full brightness: black if it is off, else its fixed color, the
+// digit color pattern, or the plain color. showDisplay() dims it for the LEDs; the web page's picture of
+// the display (/px) uses it as it is.
+void pixelColor(int x, int y, float t, int &r, int &g, int &b) {
+  r = g = b = 0;                            // off pixels stay black: the digits are the mask
+  if (!fb[y][x]) return;
+  if (fbFixed[y][x] == 255) { const uint8_t *c = dz[y - READER_Y][x]; r = c[0]; g = c[1]; b = c[2]; }
+  else if (fbFixed[y][x]) { const uint8_t *c = FIXED_COLOR[fbFixed[y][x]]; r = c[0]; g = c[1]; b = c[2]; }
+  else if (bgActive) bgColor(x, y, t, r, g, b);
+  else { r = colR; g = colG; b = colB; }
 }
 
 void showDisplay() {
@@ -399,13 +461,9 @@ void showDisplay() {
   for (int y = 0; y < DH; y++)
     for (int x = 0; x < DW; x++) {
       uint8_t *q = spiBuf + 4 + 4 * ledOf[y][x];
-      int r = 0, g = 0, b = 0;                // off pixels stay black: the digits are the mask
-      if (fb[y][x]) {
-        if (fbFixed[y][x]) { const uint8_t *c = FIXED_COLOR[fbFixed[y][x]]; r = c[0]; g = c[1]; b = c[2]; }
-        else if (bgActive) bgColor(x, y, t, r, g, b);
-        else { r = colR; g = colG; b = colB; }
-        r = r * scale / 255; g = g * scale / 255; b = b * scale / 255;
-      }
+      int r, g, b;
+      pixelColor(x, y, t, r, g, b);
+      r = r * scale / 255; g = g * scale / 255; b = b * scale / 255;
       q[0] = 0xE1;
       q[1] = b;
       q[2] = g;
@@ -439,12 +497,13 @@ void drawAddress(IPAddress ip) {
 // 21 x 21 at (1, 1) of the panel's 24 x 24 and the rest of the panel is lit as its quiet zone.
 // Left: join the access point. Right: the setup page. Replaces the address in digits, drawAddress(),
 // which is kept in case the codes do not read through the frost and the cell walls.
-void drawSetupQr() {
+void drawQr(const uint32_t *left, const uint32_t *right) {   // nullptr: that panel stays dark
   transReset();
   memset(fb, 0, sizeof(fb));
   memset(fbFixed, 0, sizeof(fbFixed));
   for (int p = 0; p < 2; p++) {
-    const uint32_t *code = p == 0 ? QR_JOIN : QR_PAGE;
+    const uint32_t *code = p == 0 ? left : right;
+    if (!code) continue;
     for (int y = 0; y < PW; y++)
       for (int x = 0; x < PW; x++) {
         bool inCode = x >= 1 && x <= QR_N && y >= 1 && y <= QR_N;
@@ -455,7 +514,62 @@ void drawSetupQr() {
   }
   showDisplay();
 }
+void drawSetupQr() { drawQr(QR_JOIN, QR_PAGE); }
+
+// The page address at boot (Justin, 2026-12-06): once the WiFi has given an address, a QR code of
+// HTTP://<address> is the first thing the panels show, and it stays for at least BOOT_QR_MS so a phone can
+// scan it. It is on the left panel (Justin, 2026-12-06); the right panel is dark.
+// The code is made here (qr_encode.h) because the address is not known until then. If it cannot be made,
+// the address is shown in digits instead for the same time.
+const uint32_t BOOT_QR_MS = 10000;
+uint32_t bootQrUntilMs = 0;                 // 0: not showing
+uint32_t qrBoot[QR_N];
+bool qrBootOk = false;
+
+void drawBootQr() {
+  if (qrBootOk) drawQr(qrBoot, nullptr);
+  else drawAddress(WiFi.localIP());
+}
+
+void startBootQr() {
+  char url[40];
+  snprintf(url, sizeof(url), "HTTP://%s", WiFi.localIP().toString().c_str());
+  qrBootOk = qrEncode(url, qrBoot);
+  if (qrBootOk) Serial.printf("boot: showing the page code for %s for %lu s\n", url, (unsigned long)(BOOT_QR_MS / 1000));
+  else Serial.printf("ERROR: could not make a QR code for '%s'; showing the address in digits instead\n", url);
+  bootQrUntilMs = millis() + BOOT_QR_MS;
+  if (bootQrUntilMs == 0) bootQrUntilMs = 1;
+  drawBootQr();
+}
+
 uint32_t qrTestUntilMs = 0;                 // serial "q N": show the setup codes for N seconds without leaving WiFi
+
+// New Year celebration (Justin, 2026-12-07): from midnight, for CELEB_S, the four time digits show "2027"
+// (20 on the hours, 27 on the minutes), flashing for the first FLASH_S and steady after that (flashing for
+// the whole half hour was "pretty harsh"), and the rows under them sparkle like confetti: each frame a few pixels light in a
+// random color or white and the rest fade. No reader number meanwhile. Called every CELEB_FRAME_MS by loop().
+const uint32_t CELEB_FRAME_MS = 60;         // leaves time between frames for the web page
+const uint32_t CELEB_FLASH_MS = 1000, CELEB_FLASH_ON_MS = 650;
+void drawCeleb(uint32_t ms) {
+  transReset();                             // no scrolling into or out of this face
+  memset(fb, 0, sizeof(fb));
+  memset(fbFixed, 0, sizeof(fbFixed));
+  if (!celebFlash || ms % CELEB_FLASH_MS < CELEB_FLASH_ON_MS) {
+    const int d[4] = {2, 0, 2, 7};
+    for (int k = 0; k < 4; k++) bigDigit(d[k], (k / 2) * PW + (k % 2) * (TIME_W + 2), 0, TIME_W, TIME_H, TIME_T);
+  }
+  for (int y = 0; y < DZ_ROWS; y++)
+    for (int x = 0; x < DW; x++) {
+      uint8_t *c = dz[y][x];
+      if (random(100) < 8) {
+        int r, g, b;
+        hsvToRgb(random(256), random(4) ? 255 : 0, 255, r, g, b);   // one in four is white
+        c[0] = r; c[1] = g; c[2] = b;
+      } else { c[0] = c[0] * 3 / 5; c[1] = c[1] * 3 / 5; c[2] = c[2] * 3 / 5; }
+      if (c[0] > 8 || c[1] > 8 || c[2] > 8) { fb[READER_Y + y][x] = 1; fbFixed[READER_Y + y][x] = 255; }
+    }
+  showDisplay();
+}
 
 // hh < 0: no time yet, dashes.
 // ss < 0 (the default): the reader number on the small row. ss >= 0 is Clock mode (Justin, 2026-12-05): no
@@ -760,14 +874,23 @@ void swRebase() {
   }
 }
 
-// Countdown: the reading starts at 2027-01-01 00:00:00 local time. KICKOFF_LOCAL_S is that wall-clock moment
-// written as if it were UTC (1798761600 = 2027-01-01T00:00:00Z); taking off the active UTC offset gives the
-// real moment, so the target follows the time zone setting. In Chicago (UTC-06:00) that is 06:00:00 UTC.
-const uint32_t KICKOFF_LOCAL_S = 1798761600UL;
+// Countdown: the reading starts at 2027-01-01 01:00:00 Chicago time, UTC-06:00 (Justin, 2026-12-07), which is
+// 2027-01-01T07:00:00Z = 1798786800. A fixed moment: the clock's time zone setting does not move it.
+// It extends a New Year's Eve party, so the countdown has three parts (Justin, 2026-12-07):
+//   0  until midnight in Chicago, MID_GAP_S before the reading: the time left to midnight
+//   1  from midnight for CELEB_S: the celebration, see drawCeleb()
+//   2  after that: the time left to the reading, from 30:00 down
+const uint32_t KICKOFF_UTC_S = 1798786800UL;
 uint32_t kickoffTestS = 0;                  // serial k N: a stand-in kickoff, UTC seconds; 0 = the real one
 bool testFlipped = false;                   // a test kickoff has happened; cfgBeforeTest holds what it replaced
 
-uint32_t kickoffUtc() { return kickoffTestS ? kickoffTestS : (uint32_t)((int64_t)KICKOFF_LOCAL_S - activeOffset()); }
+const long MID_GAP_S = 3600, CELEB_S = 1800, FLASH_S = 60;
+long testGapS = 0, testCelebS = 0, testFlashS = 0;          // the same two for a test kickoff: serial y N sets them, k N leaves them 0 (no midnight part)
+long midGap() { return kickoffTestS ? testGapS : MID_GAP_S; }
+long celebLen() { return kickoffTestS ? testCelebS : CELEB_S; }
+long flashLen() { return kickoffTestS ? testFlashS : FLASH_S; }
+
+uint32_t kickoffUtc() { return kickoffTestS ? kickoffTestS : KICKOFF_UTC_S; }
 
 // Seconds until the kickoff, zero or negative once it has passed. False while there is no network time.
 bool cdRemaining(long &out) {
@@ -782,6 +905,24 @@ void cdFace(long rem, int &a, int &b) {
   if (rem >= 86400) { a = rem / 86400 % 100; b = rem / 3600 % 24; }
   else if (rem >= 3600) { a = rem / 3600; b = rem / 60 % 60; }
   else { a = rem / 60; b = rem % 60; }
+}
+
+// Which part of the countdown rem seconds before the reading is in (rem > 0), and the two numbers shown.
+int cdShown(long rem, int &a, int &b) {
+  long g = midGap();
+  if (rem > g) { cdFace(rem - g, a, b); return 0; }
+  if (rem > g - celebLen()) { a = 20; b = 27; return 1; }
+  cdFace(rem, a, b);
+  return 2;
+}
+
+// What the two numbers are, for the page
+const char *cdUnit(long rem) {
+  int a, b;
+  int ph = cdShown(rem, a, b);
+  if (ph == 1) return "Happy New Year";
+  long t = ph == 0 ? rem - midGap() : rem;
+  return t >= 86400 ? "days : hours" : t >= 3600 ? "hours : minutes" : "minutes : seconds";
 }
 
 // Brightness. Night: Clock mode, night dimming on, the time known, and the local hour inside the night hours.
@@ -825,7 +966,7 @@ const int16_t OFFSETS_MIN[] = {-720, -660, -600, -570, -540, -480, -420, -360, -
 
 // What the display shows, for the page's script: m mode, t seconds (of the day in clock mode, elapsed in
 // stopwatch mode, left in countdown mode), ok 0 while there is no time to show, run 1 while the stopwatch
-// runs, r the reader number.
+// runs, r the reader number, g and c the countdown's midGap() and celebLen().
 String stateJson() {
   uint32_t el = 0;
   bool ok = cfg.mode == 1 ? swElapsed(el) : timeOk;
@@ -836,12 +977,32 @@ String stateJson() {
     t = (long)(((local % 86400) + 86400) % 86400);
   }
   return "{\"m\":" + String(cfg.mode) + ",\"t\":" + String(t) + ",\"ok\":" + String(ok ? 1 : 0) +
-         ",\"run\":" + String(cfg.swRunning ? 1 : 0) + ",\"r\":" + String(cfg.reader) + ",\"h\":" + String(cfg.hour12) + "}";
+         ",\"run\":" + String(cfg.swRunning ? 1 : 0) + ",\"r\":" + String(cfg.reader) + ",\"h\":" + String(cfg.hour12) +
+         ",\"g\":" + String(midGap()) + ",\"c\":" + String(celebLen()) + "}";
 }
 
 void handleState() {
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", stateJson());
+}
+
+// The display as it is now, for the picture of it on the page: 6 hex digits (rrggbb, full brightness) for
+// each of the DW x DH pixels, row by row from the top left. The colors come from pixelColor(), so the page
+// shows the same digits, weather, QR codes, scrolling and color pattern as the LEDs.
+void handlePx() {
+  static char out[DW * DH * 6 + 1];
+  static const char HEX_DIGIT[] = "0123456789abcdef";
+  float t = millis() * 0.001f;
+  char *q = out;
+  for (int y = 0; y < DH; y++)
+    for (int x = 0; x < DW; x++) {
+      int c[3];
+      pixelColor(x, y, t, c[0], c[1], c[2]);
+      for (int k = 0; k < 3; k++) { *q++ = HEX_DIGIT[(c[k] >> 4) & 15]; *q++ = HEX_DIGIT[c[k] & 15]; }
+    }
+  *q = 0;
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/plain", out);
 }
 
 void handleReaderPage() {
@@ -864,32 +1025,49 @@ void handleReaderPage() {
   long rem = 0;
   if (cfg.mode == 2 && cdRemaining(rem)) {
     int a = 0, b = 0;
-    if (rem > 0) cdFace(rem, a, b);
+    if (rem > 0) cdShown(rem, a, b);
     snprintf(now, sizeof(now), "%02d:%02d", a, b);
   }
   s += String("<h3>") + (cfg.mode == 2 ? "Countdown" : cfg.mode == 1 ? "Stopwatch" : "Clock") +
-       "</h3><div class=n id=now style='font-size:3em'>" + now + "</div>";
+       "</h3><canvas id=px width=500 height=250 style='width:100%;background:#e4e4e4;border-radius:.5em'></canvas>"
+       "<div id=now style='display:none'>" + now + "</div>";
+  // The picture of the display (Justin, 2026-12-06: "the app should look like the real clock"): the two
+  // 24 x 24 panels with the gap between them, one dot per LED, redrawn from /px while the page is in front.
+  // The clock's face is white, so off LEDs are white dots on a light grey ground (Justin, 2026-12-06; grey
+  // dots on white were tried the same day and dropped). The next /px is asked for 10 ms after the last one is drawn, as fast as the clock answers, so the odometer
+  // scroll shows; at 200 ms it showed two frames of a 450 ms scroll and looked slow on the phone.
+  // The time in words is still kept, hidden, in #now.
+  s += "<script>(function(){var c=document.getElementById('px'),g=c.getContext('2d');"
+       "function draw(t){g.clearRect(0,0,500,250);for(var y=0;y<24;y++)for(var x=0;x<48;x++){"
+       "var h=t.substr((y*48+x)*6,6),on=h!='000000';g.fillStyle=on?'#'+h:'#fff';g.beginPath();"
+       "g.arc(10+x*10+(x>23?10:0),10+y*10,4.2,0,7);g.fill()}}"
+       "function poll(){if(document.hidden){setTimeout(poll,500);return}"
+       "fetch('/px').then(function(r){return r.text()}).then(function(t){"
+       "if(t.length==6912)draw(t);setTimeout(poll,10)}).catch(function(){setTimeout(poll,2000)})}"
+       "poll()})();</script>";
   // countdown: the same two numbers as the display (cdFace), and under them what they are, since the same
   // digits mean days:hours, hours:minutes or minutes:seconds depending on how much time is left
   if (cfg.mode == 2)
     s += String("<p id=unit style='margin:0;color:#666'>") +
-         (rem >= 86400 ? "days : hours" : rem >= 3600 ? "hours : minutes" : "minutes : seconds") + "</p>";
+         (rem > 0 ? cdUnit(rem) : "minutes : seconds") + "</p>";
   if (cfg.mode == 2)
-    s += "<p>Time left until midnight, Jan 1, 2027, at " + offsetLabel(activeOffset()) + ": days:hours, then hours:minutes "
-         "in the last day, minutes:seconds in the last hour. At zero the stopwatch starts from 00:00 as the reading timer.</p>";
+    s += "<p>First the time left until midnight, Jan 1, 2027, Chicago time (UTC-06:00): days:hours, then hours:minutes "
+         "in the last day, minutes:seconds in the last hour. From midnight to 12:30 AM it shows 2027, flashing for the first minute. Then it counts "
+         "down the last 30 minutes to the reading at 1:00 AM, and at zero the stopwatch starts from 00:00 as the reading timer.</p>";
   // keep the time on the page moving: count in the browser, and ask the clock for its state every 5 s
   s += "<script>var S=" + stateJson() + ",T0=Date.now();"
        "function p2(n){return(n<10?'0':'')+n}"
        "function tick(){var e=document.getElementById('now');if(!S.ok){e.textContent='--:--';return}"
        "var d=Math.floor((Date.now()-T0)/1000),t=S.m==2?Math.max(S.t-d,0):S.t+((S.m==0||S.run)?d:0);"
        "if(S.m==2&&t==0&&!S.z){S.z=1;setTimeout(sync,1500)}"
-       "if(S.m==0){t=t%86400;var H=Math.floor(t/3600),M=p2(Math.floor(t/60)%60);"
+       "var q=t;if(S.m==2){if(t>S.g)q=t-S.g;else if(t>S.g-S.c)q=-1}"
+       "if(q<0)e.textContent='20:27';else if(S.m==0){t=t%86400;var H=Math.floor(t/3600),M=p2(Math.floor(t/60)%60);"
        "e.textContent=S.h?((H+11)%12+1)+':'+M+(H>=12?' PM':' AM'):p2(H)+':'+M}"
-       "else if(S.m==2&&t>=86400)e.textContent=p2(Math.floor(t/86400)%100)+':'+p2(Math.floor(t/3600)%24);"
-       "else if(t<3600)e.textContent=p2(Math.floor(t/60))+':'+p2(t%60);"
-       "else e.textContent=p2(Math.floor(t/3600))+':'+p2(Math.floor(t/60)%60);"
+       "else if(S.m==2&&q>=86400)e.textContent=p2(Math.floor(q/86400)%100)+':'+p2(Math.floor(q/3600)%24);"
+       "else if(q<3600)e.textContent=p2(Math.floor(q/60))+':'+p2(q%60);"
+       "else e.textContent=p2(Math.floor(q/3600))+':'+p2(Math.floor(q/60)%60);"
        "var u=document.getElementById('unit');"
-       "if(u&&S.m==2)u.textContent=t>=86400?'days : hours':t>=3600?'hours : minutes':'minutes : seconds';"
+       "if(u&&S.m==2)u.textContent=q<0?'Happy New Year':q>=86400?'days : hours':q>=3600?'hours : minutes':'minutes : seconds';"
        "document.getElementById('rd').textContent=S.r}"
        "function sync(){fetch('/state').then(function(r){return r.json()}).then(function(j){"
        "if(j.m!=S.m||j.run!=S.run||j.h!=S.h){location.reload();return}S=j;T0=Date.now();tick()}).catch(function(){})}"
@@ -1480,6 +1658,7 @@ void startClock() {
   if (!MDNS.begin(HOST_NAME)) Serial.println("ERROR: could not start mDNS; use the numeric address");
   server.on("/", handleReaderPage);
   server.on("/state", handleState);
+  server.on("/px", handlePx);
   server.on("/step", HTTP_POST, handleStep);
   server.on("/set", HTTP_POST, handleSet);
   server.on("/mode", HTTP_POST, handleMode);
@@ -1525,12 +1704,26 @@ void serialCommand(String line) {
     setReader(line.substring(1).toInt(), "serial");
   } else if (line.length() == 3 && line.startsWith("m ") && isDigit(line[2])) {
     setMode(line[2] - '0', "serial");
+  } else if (line.startsWith("y ") && line.length() > 2 && isDigit(line[2])) {
+    // test of the New Year sequence: midnight N s from now, a 20 s celebration (flashing for its first 8 s), the reading 40 s after midnight
+    long n = line.substring(2).toInt();
+    if (n <= 0) Serial.println("ERROR: y needs a number of seconds above 0; k 0 ends a test");
+    else if (!timeOk) Serial.println("ERROR: no network time yet, so a test midnight cannot be set");
+    else {
+      testGapS = 40;
+      testCelebS = 20;
+      testFlashS = 8;
+      kickoffTestS = (uint32_t)time(nullptr) + n + testGapS;
+      lastPrint = 0;
+      Serial.printf("TEST: midnight %ld s from now, celebration 20 s (8 s flashing), reading 40 s after midnight; k 0 or a restart puts the real date back\n", n);
+    }
   } else if (line.startsWith("k ") && line.length() > 2 && isDigit(line[2])) {
     long n = line.substring(2).toInt();
     if (n > 0 && !timeOk) {
       Serial.println("ERROR: no network time yet, so a test kickoff cannot be set");
     } else {
       kickoffTestS = n > 0 ? (uint32_t)time(nullptr) + n : 0;
+      testGapS = testCelebS = testFlashS = 0;                // a k test has no midnight part
       lastPrint = 0;
       if (n == 0 && testFlipped) {              // undo a test kickoff: the mode and the stopwatch as they were
         cfg.mode = cfgBeforeTest.mode;
@@ -1544,10 +1737,10 @@ void serialCommand(String line) {
         Serial.println("test kickoff undone: mode and stopwatch restored");
       }
       if (n > 0) Serial.printf("TEST: the countdown now ends %ld s from now; k 0 or a restart puts the real date back\n", n);
-      else Serial.println("countdown back on the real date, 2027-01-01 00:00 local");
+      else Serial.println("countdown back on the real start, 2027-01-01 01:00 Chicago time (07:00 UTC)");
     }
   } else {
-    Serial.printf("ERROR: rejected '%s'; commands are x, r N, m N, k N, w\n", line.c_str());
+    Serial.printf("ERROR: rejected '%s'; commands are x, r N, m N, k N, y N, w\n", line.c_str());
   }
 }
 
@@ -1562,15 +1755,19 @@ void setup() {
   SPI1.setSCK(26);
   SPI1.setTX(27);
   SPI1.begin();
-  drawFace(-1, 0, cfg.reader);              // dashes until there is a time
-  if (cfg.ssid[0] && joinWifi()) startClock();
+  memset(fb, 0, sizeof(fb));                // dark while joining: the page code is the first thing shown
+  showDisplay();
+  if (cfg.ssid[0] && joinWifi()) { startBootQr(); startClock(); }
   else startAccessPoint();
 }
 
 void loop() {
   uint32_t ms = millis();
   if (Serial.available()) serialCommand(Serial.readStringUntil('\n'));
-  server.handleClient();
+  // One call moves a request one step (accept, read and answer, close), and a pass of loop() can take 40 ms
+  // when it sends a frame to the LEDs. Several calls here let a request that has fully arrived finish in one
+  // pass; the page's picture of the display asks for /px many times a second (2026-12-06).
+  for (int k = 0; k < 4; k++) server.handleClient();
   if (apMode) {
     dns.processNextRequest();
     if (cfg.ssid[0] && ms - apStart > AP_RETRY_MS && WiFi.softAPgetStationNum() == 0) {
@@ -1587,7 +1784,7 @@ void loop() {
   bgActive = apMode ? 0 : cfg.bg;
   fontActive = cfg.font;
   static int shownLevel = -1;
-  int level = apMode ? DIM_DAY_DEFAULT : activeLevel();   // the setup address always at the default level
+  int level = apMode || bootQrUntilMs ? DIM_DAY_DEFAULT : activeLevel();   // setup and boot codes always at the default level
   if (level != shownLevel) {
     Serial.printf("brightness now %d%%%s\n", level, apMode ? "" : isNight() ? " (night)" : " (day)");
     shownLevel = level;
@@ -1603,7 +1800,10 @@ void loop() {
     lastFrame = ms;
     scrolling = transRunning();
   }
-  if (bgActive && lastPrint != 0 && ms - lastFrame >= BG_FRAME_MS) {   // keep the pattern moving between the 1 s updates
+  if (celebOn && lastPrint != 0 && ms - lastFrame >= CELEB_FRAME_MS) {   // the New Year celebration: its own frames
+    lastFrame = ms;
+    drawCeleb(ms);
+  } else if (!celebOn && bgActive && lastPrint != 0 && ms - lastFrame >= BG_FRAME_MS) {   // keep the pattern moving between the 1 s updates
     lastFrame = ms;
     showDisplay();
   }
@@ -1615,9 +1815,16 @@ void loop() {
   if (!apMode && (cfg.mode == 2 || cfg.mode == 0) && timeOk) due = lastPrint == 0 || time(nullptr) != lastSec;
   if (due) {
     transJump = lastPrint == 0;                 // asked for by a button or setting: digits may roll several steps
+    celebOn = false;                            // set again below while the celebration is on
     lastPrint = ms ? ms : 1;
     lastSec = time(nullptr);
     digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
+    if (bootQrUntilMs && !apMode) {
+      if ((int32_t)(ms - bootQrUntilMs) < 0) { drawBootQr(); return; }
+      bootQrUntilMs = 0;
+      lastPrint = 0;                            // the level may change now; come back and draw the clock
+      return;
+    }
     if (qrTestUntilMs && !apMode) {
       if ((int32_t)(ms - qrTestUntilMs) < 0) {
         drawSetupQr();
@@ -1666,11 +1873,13 @@ void loop() {
         if (rem < 0) lastPrint = 0;             // picked after the moment: show the timer's real value at once
       } else {
         int a, b;
-        cdFace(rem, a, b);
-        if (rem >= 100L * 86400) Serial.println("ERROR: more than 99 days left, the display shows the days modulo 100");
-        drawFace(a, b, cfg.reader);
-        Serial.printf("countdown %ldd %02ld:%02ld:%02ld left%s, showing %02d:%02d  reader %ld%s\n", rem / 86400, rem / 3600 % 24,
-                      rem / 60 % 60, rem % 60, kickoffTestS ? " (TEST)" : "", a, b, (long)cfg.reader,
+        int ph = cdShown(rem, a, b);
+        if (rem - midGap() >= 100L * 86400) Serial.println("ERROR: more than 99 days left, the display shows the days modulo 100");
+        if (ph == 1) { celebOn = true; celebFlash = midGap() - rem < flashLen(); drawCeleb(ms); }
+        else drawFace(a, b, cfg.reader);
+        Serial.printf("countdown %ldd %02ld:%02ld:%02ld to the reading%s, %s, showing %02d:%02d  reader %ld%s\n", rem / 86400, rem / 3600 % 24,
+                      rem / 60 % 60, rem % 60, kickoffTestS ? " (TEST)" : "",
+                      ph == 0 ? "counting to midnight" : ph == 1 ? "NEW YEAR celebration" : "counting to the reading", a, b, (long)cfg.reader,
                       WiFi.status() == WL_CONNECTED ? "" : "  WIFI DOWN");
       }
     } else if (!timeOk) {
