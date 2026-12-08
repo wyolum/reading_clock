@@ -84,6 +84,10 @@
 //        timer a test kickoff starts is not saved. k 0 ends the test: the
 //        real date is back, and so are the mode and the stopwatch as they
 //        were before the test kickoff. A restart does the same.
+//   a    for testing: restart into the access point once, keeping the saved WiFi
+//   i N T  for testing: weather icon N (0 to 7) with T degrees; i -1 ends it
+//   t N Y  for testing: the countdown reads the time as N s before Jan 1 of year Y; t 0 ends it
+//   q N  show the WiFi setup codes for N seconds without leaving WiFi
 //   w    swap which half of the display is first in the chain. With only one
 //        panel connected it shows the hours half; after w, the minutes and
 //        reader half. Not saved: power-up is always hours first.
@@ -98,6 +102,7 @@
 #include <LEAmDNS.h>
 #include <time.h>
 #include <SPI.h>
+#include <hardware/watchdog.h>              // scratch register for the serial "a" command
 #include "digit_fonts.h"                    // DIGIT_FONT, from 2026-12-05_build_digit_fonts.py
 #include "qr_setup.h"
 #include "qr_encode.h"                       // AP_NAME, QR_JOIN, QR_PAGE, from 2026-12-05_build_setup_qr.py
@@ -707,6 +712,12 @@ Config cfg;
 WebServer server(80);
 DNSServer dns;
 bool apMode = false, timeOk = false, offsetOk = false;
+// Running without a network (Justin, 2026-12-07, for the day there is no WiFi to join): picked on the setup
+// page. The access point stays up and serves the control page; the time and the UTC offset come from the
+// phone or computer that pressed the button. No clock chip: the time drifts with the Pico's crystal and is
+// lost in a power cut. Until the next restart. Nothing about it is saved.
+bool offline = false;
+int32_t offlineOffS = 0;
 uint32_t lastPrint = 0;                     // millis of the last once-a-second update
 uint32_t apStart = 0, nextOffsetMs = 0;
 
@@ -845,13 +856,71 @@ const char PAGE_HEAD[] =
   ".n{font-size:5em;margin:.2em 0}.row{display:flex;gap:.5em}</style></head><body>";
 
 // ---------- access point: ask for the WiFi name and password ----------
-void handleSetupPage() {
+// The browser's own time and UTC offset, put into a form's hidden fields as it is sent
+const char *DEV_FIELDS = "<input type=hidden name=off><input type=hidden name=epoch>";
+const char *DEV_FILL = "this.off.value=-new Date().getTimezoneOffset();this.epoch.value=Math.round(Date.now()/1000)";
+
+void handleWifiForm() {
   String s = PAGE_HEAD;
   s += "<h2>Reading clock WiFi</h2><form method=post action=/save>"
        "<input name=ssid placeholder='WiFi name' maxlength=32 value=\"" + htmlEscape(cfg.ssid) + "\">"
        "<input name=pass type=password placeholder='Password' maxlength=63>"
-       "<button>Save and restart</button></form></body></html>";
+       "<button>Save and restart</button></form>";
+  if (!offline)
+    s += String("<h2>Or run without WiFi</h2><form method=post action=/offline onsubmit=\"") + DEV_FILL + "\">" + DEV_FIELDS +
+         "<button>Run without WiFi</button></form><p style='color:#888'>The clock takes the time from this phone or computer and "
+         "runs by itself. This page stays reachable by joining the clock's own network, " + AP_NAME + ". The time drifts a little, "
+         "and is lost when the power goes off: then press this again.</p>";
+  s += "</body></html>";
   server.send(200, "text/html", s);
+}
+
+// "/" and every unknown address while the access point is up: the WiFi form, or the control page when the
+// clock runs without a network
+void handleSetupPage() {
+  if (offline) handleReaderPage();
+  else handleWifiForm();
+}
+
+// Reads the off and epoch fields a browser sent. Answers 400 and returns false when they are not usable.
+bool deviceTime(long &m, unsigned long long &e) {
+  char *end1, *end2;
+  String so = server.arg("off"), se = server.arg("epoch");
+  m = strtol(so.c_str(), &end1, 10);
+  e = strtoull(se.c_str(), &end2, 10);
+  if (so.length() == 0 || *end1 || m < -720 || m > 840 || m % 15 != 0) {
+    server.send(400, "text/plain", "ERROR: the device sent no usable UTC offset (minutes, -720 to 840, a multiple of 15)");
+    return false;
+  }
+  if (se.length() == 0 || *end2 || e < 1600000000ULL || e > 4200000000ULL) {
+    server.send(400, "text/plain", "ERROR: the device sent no usable time (seconds since 1970)");
+    return false;
+  }
+  return true;
+}
+
+void setTimeFrom(unsigned long long e, long m) {
+  struct timeval tv = {(time_t)e, 0};
+  settimeofday(&tv, nullptr);
+  offlineOffS = m * 60;
+  Serial.printf("no network: time set from the page's device, %llu s since 1970, offset %+ld s\n", e, m * 60);
+}
+
+void handleOffline() {
+  long m;
+  unsigned long long e;
+  if (!deviceTime(m, e)) return;
+  setTimeFrom(e, m);
+  if (!offline) {
+    offline = true;
+    apMode = false;                           // the display and the page act as the clock; the access point stays up
+    timeOk = true;
+    swRebase();
+    clockRoutes();
+    Serial.println("running without a network until the next restart; the page is at http://192.168.42.1 on the clock's own access point");
+  }
+  lastPrint = 0;
+  redirectHome();
 }
 
 void handleSave() {
@@ -879,6 +948,8 @@ void startAccessPoint() {
   dns.start(53, "*", WiFi.softAPIP());      // every name leads here, so phones show the page
   server.on("/", handleSetupPage);
   server.on("/save", HTTP_POST, handleSave);
+  server.on("/offline", HTTP_POST, handleOffline);
+  server.on("/wifi", handleWifiForm);
   server.onNotFound(handleSetupPage);
   server.begin();
   Serial.printf("access point '%s' up, open http://%s\n", AP_NAME, WiFi.softAPIP().toString().c_str());
@@ -888,7 +959,7 @@ void startAccessPoint() {
 // ---------- time helpers ----------
 // Whole seconds since power-up, from the 64 bit counter: millis() / 1000 would wrap after 49.7 days
 uint32_t upS() { return (uint32_t)(time_us_64() / 1000000ULL); }
-int32_t activeOffset() { return cfg.tzAuto ? cfg.offsetS : cfg.manualOffsetS; }
+int32_t activeOffset() { return offline ? offlineOffS : cfg.tzAuto ? cfg.offsetS : cfg.manualOffsetS; }
 
 // Stopwatch seconds so far. False while it is running on a start time that
 // needs the network time and there is none yet (just after a power cut).
@@ -1085,6 +1156,10 @@ void handlePx() {
 void handleReaderPage() {
   String s = PAGE_HEAD;
   s += "<style>.on{background:#2a6;color:#fff}h3{margin:1.2em 0 .2em}button:disabled{opacity:.35}</style>";
+  if (offline)
+    s += "<p style='background:#fe9;padding:.5em;border-radius:.4em'>Running without WiFi. The time came from a phone or computer: "
+         "it drifts a little and is lost when the power goes off. \"Set from this device\" under Time zone sets it again. "
+         "<a href=/wifi>WiFi setup</a></p>";
   // what the display shows now
   uint32_t el = 0;
   bool elOk = swElapsed(el);
@@ -1256,7 +1331,7 @@ c.addEventListener('pointercancel',function(){down=false;});
          "\" style='font-size:1.1em;width:5em'> Longitude <input name=lon size=8 value=\"" + (wxHavePlace() ? String(wxLon(), 2) : String("")) +
          "\" style='font-size:1.1em;width:5em'></p><button>Set place by hand</button></form>";
   }
-  s += "<h3>Time zone</h3><p>Now: " + offsetLabel(activeOffset()) + (cfg.tzAuto ? " (auto)" : " (manual)") + "</p><div class=row>" +
+  s += "<h3>Time zone</h3><p>Now: " + offsetLabel(activeOffset()) + (offline ? " (from a device, no network)" : cfg.tzAuto ? " (auto)" : " (manual)") + "</p><div class=row>" +
        button("/tz", "auto", "1", "Auto: " + offsetLabel(cfg.offsetS), cfg.tzAuto) + "</div>"
        "<form method=post action=/tz><select name=off style='font-size:1.4em;width:100%;padding:.4em'>";
   for (unsigned k = 0; k < sizeof(OFFSETS_MIN) / sizeof(OFFSETS_MIN[0]); k++) {
@@ -1524,22 +1599,36 @@ void handleWx() {
 }
 
 void handleZone() {
+  if (offline) {                              // no network: nothing is saved, the offset lives in offlineOffS
+    if (server.arg("dev") == "1") {
+      long m;
+      unsigned long long e;
+      if (!deviceTime(m, e)) return;
+      setTimeFrom(e, m);
+    } else if (server.arg("auto") == "1") {
+      server.send(400, "text/plain", "ERROR: Auto needs a network, and the clock is running without one");
+      return;
+    } else {
+      long m = server.arg("off").toInt();
+      bool known = false;
+      for (unsigned k = 0; k < sizeof(OFFSETS_MIN) / sizeof(OFFSETS_MIN[0]); k++) known = known || OFFSETS_MIN[k] == m;
+      if (!known || server.arg("off").length() == 0) {
+        server.send(400, "text/plain", "ERROR: that is not a UTC offset on the list");
+        return;
+      }
+      offlineOffS = m * 60;
+    }
+    lastPrint = 0;
+    redirectHome();
+    return;
+  }
   if (server.arg("auto") == "1") {
     cfg.tzAuto = 1;
   } else if (server.arg("dev") == "1") {
     // from the browser: off, its UTC offset in minutes; epoch, its time in seconds since 1970 (UTC)
-    char *end1, *end2;
-    String so = server.arg("off"), se = server.arg("epoch");
-    long m = strtol(so.c_str(), &end1, 10);
-    unsigned long long e = strtoull(se.c_str(), &end2, 10);
-    if (so.length() == 0 || *end1 || m < -720 || m > 840 || m % 15 != 0) {
-      server.send(400, "text/plain", "ERROR: the device sent no usable UTC offset (minutes, -720 to 840, a multiple of 15)");
-      return;
-    }
-    if (se.length() == 0 || *end2 || e < 1600000000ULL || e > 4200000000ULL) {
-      server.send(400, "text/plain", "ERROR: the device sent no usable time (seconds since 1970)");
-      return;
-    }
+    long m;
+    unsigned long long e;
+    if (!deviceTime(m, e)) return;
     cfg.manualOffsetS = m * 60;
     cfg.tzAuto = 0;
     if (!timeOk) {
@@ -1759,15 +1848,8 @@ bool joinWifi() {
   return true;
 }
 
-void startClock() {
-  NTP.begin("pool.ntp.org", "time.nist.gov");
-  uint32_t t0 = millis();
-  while (time(nullptr) < 1600000000 && millis() - t0 < NTP_WAIT_MS) delay(200);
-  timeOk = time(nullptr) >= 1600000000;
-  if (timeOk) swRebase();
-  if (!timeOk) Serial.println("ERROR: no NTP time yet; it keeps trying in the background");
-  fetchOffset();
-  if (!MDNS.begin(HOST_NAME)) Serial.println("ERROR: could not start mDNS; use the numeric address");
+// The control page's addresses. In the access point "/" is already taken by handleSetupPage(), which hands on.
+void clockRoutes() {
   server.on("/", handleReaderPage);
   server.on("/state", handleState);
   server.on("/px", handlePx);
@@ -1783,15 +1865,36 @@ void startClock() {
   server.on("/wx", HTTP_POST, handleWx);
   server.on("/hours", HTTP_POST, handleHours);
   server.on("/trans", HTTP_POST, handleTrans);
+}
+
+void startClock() {
+  NTP.begin("pool.ntp.org", "time.nist.gov");
+  uint32_t t0 = millis();
+  while (time(nullptr) < 1600000000 && millis() - t0 < NTP_WAIT_MS) delay(200);
+  timeOk = time(nullptr) >= 1600000000;
+  if (timeOk) swRebase();
+  if (!timeOk) Serial.println("ERROR: no NTP time yet; it keeps trying in the background");
+  fetchOffset();
+  if (!MDNS.begin(HOST_NAME)) Serial.println("ERROR: could not start mDNS; use the numeric address");
+  clockRoutes();
   server.begin();
   MDNS.addService("http", "tcp", 80);
   Serial.printf("reader page at http://%s.local or http://%s\n", HOST_NAME, WiFi.localIP().toString().c_str());
 }
 
+const uint32_t AP_ONCE_MARK = 0x41504F4E;      // "APON"
 void serialCommand(String line) {
   line.trim();
   if (line.length() == 0) return;
-  if (line == "x") {
+  if (line == "a") {
+    // test: restart straight into the access point, keeping the saved WiFi. The mark survives the restart in
+    // a watchdog scratch register and is cleared when read. With saved WiFi the access point gives up after
+    // AP_RETRY_MS with no phone joined and restarts onto the WiFi again.
+    watchdog_hw->scratch[0] = AP_ONCE_MARK;
+    Serial.println("restarting into the access point once; the saved WiFi is kept");
+    delay(500);
+    rp2040.reboot();
+  } else if (line == "x") {
     cfg.ssid[0] = 0; cfg.pass[0] = 0;
     saveConfig();
     Serial.println("WiFi forgotten, restarting");
@@ -1883,7 +1986,7 @@ void serialCommand(String line) {
       else Serial.println("countdown back on the real dates: the next New Year, local time; the reading 2027-01-01 01:00 Chicago time (07:00 UTC)");
     }
   } else {
-    Serial.printf("ERROR: rejected '%s'; commands are x, r N, m N, k N, y N, n N, i N T, t N Y, q N, w\n", line.c_str());
+    Serial.printf("ERROR: rejected '%s'; commands are x, a, r N, m N, k N, y N, n N, i N T, t N Y, q N, w\n", line.c_str());
   }
 }
 
@@ -1900,7 +2003,10 @@ void setup() {
   SPI1.begin();
   memset(fb, 0, sizeof(fb));                // dark while joining: the page code is the first thing shown
   showDisplay();
-  if (cfg.ssid[0] && joinWifi()) { startBootQr(); startClock(); }
+  bool apOnce = watchdog_hw->scratch[0] == AP_ONCE_MARK;
+  watchdog_hw->scratch[0] = 0;
+  if (apOnce) Serial.println("serial a: skipping the saved WiFi this once");
+  if (!apOnce && cfg.ssid[0] && joinWifi()) { startBootQr(); startClock(); }
   else startAccessPoint();
 }
 
@@ -1911,9 +2017,9 @@ void loop() {
   // when it sends a frame to the LEDs. Several calls here let a request that has fully arrived finish in one
   // pass; the page's picture of the display asks for /px many times a second (2026-12-06).
   for (int k = 0; k < 4; k++) server.handleClient();
-  if (apMode) {
+  if (apMode || offline) {
     dns.processNextRequest();
-    if (cfg.ssid[0] && ms - apStart > AP_RETRY_MS && WiFi.softAPgetStationNum() == 0) {
+    if (!offline && cfg.ssid[0] && ms - apStart > AP_RETRY_MS && WiFi.softAPgetStationNum() == 0) {
       Serial.println("access point timed out, restarting to try the saved WiFi again");
       delay(200);
       rp2040.reboot();
@@ -2041,7 +2147,7 @@ void loop() {
       else drawFace(h24, sod / 60 % 60, cfg.reader, sod % 60);
       Serial.printf("%02d:%02d:%02d  reader %ld  offset %+ld s (%s)%s\n", sod / 3600, sod / 60 % 60, sod % 60,
                     (long)cfg.reader, (long)activeOffset(),
-                    cfg.tzAuto ? (offsetOk ? "auto" : "auto, saved, not confirmed") : "manual",
+                    offline ? "from a device, no network" : cfg.tzAuto ? (offsetOk ? "auto" : "auto, saved, not confirmed") : "manual",
                     WiFi.status() == WL_CONNECTED ? "" : "  WIFI DOWN");
     }
   }
