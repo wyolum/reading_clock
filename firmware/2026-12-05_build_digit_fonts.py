@@ -63,6 +63,27 @@ OVERRIDE = {
         "#####..##..",
         ".######....",
     ],
+    # Serif 4 (Justin, 2026-12-07, drawn in the pixel painter): the stem is 3 columns wide all the way down;
+    # the rasterizer widened it by one pixel to the right just above and just below the crossbar.
+    ("Serif", 4): [
+        ".......##..",
+        ".......##..",
+        "......###..",
+        ".....####..",
+        ".....####..",
+        "....#.###..",
+        "...#..###..",
+        "..##..###..",
+        "..#...###..",
+        ".#....###..",
+        "##....###..",
+        "###########",
+        "###########",
+        "......###..",
+        "......###..",
+        "......###..",
+        "......###..",
+    ],
 }
 SEGMENT_EXT = 1                 # see segment(): 1 is Justin's pick; 2 gives the full-length bars he compared it with
 SEG = [0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F]   # as in the firmware

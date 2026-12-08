@@ -31,15 +31,19 @@
 //        - reader number: + and - buttons and a text box
 //        - mode: Clock (time of day), Stopwatch (counted up: minutes and seconds
 //          for the first hour, hours and minutes after that), or Countdown
-//          (Justin, 2026-12-05): the time left until the reading starts,
-//          2027-01-01 01:00 Chicago time (UTC-06:00), a fixed moment that does
-//          not move with the clock's time zone setting (Justin, 2026-12-07;
-//          it was midnight local before), as days and hours while a day or more is
-//          left, hours and minutes inside the last day, minutes and seconds
-//          inside the last hour. At zero it switches itself to Stopwatch,
-//          reset and running from that moment: the reading timer. Picked
-//          after that moment, it does the same at once, so a power cut over
-//          the start still ends in a timer counted from the start.
+//          (Justin, 2026-12-07): the New Year countdown, every year. It
+//          shows the time left until the next Jan 1, 00:00 in the clock's
+//          own time zone (2027 alone: 00:00 Chicago time, always), as days and hours while a day or more is left,
+//          hours and minutes inside the last day, minutes and seconds
+//          inside the last hour. From midnight it shows the new year for
+//          half an hour (flashing for the first minute, confetti below),
+//          then starts over for the year after that.
+//          One year is special: the reading starts 2027-01-01 01:00 Chicago
+//          time (07:00 UTC, a fixed moment). After the 2027 celebration the
+//          countdown shows the time left to the reading, and at zero it
+//          switches itself to Stopwatch, reset and running from that
+//          moment: the reading timer. That happens once (saved in flash);
+//          picked up to a week late, after a power cut, it still does it.
 //        - stopwatch: Start, Pause, Stop and Reset, on the page only in Stopwatch
 //          mode, under the time (Justin, 2026-12-05). Start also switches the
 //          display to Stopwatch mode, for a Start sent from a page left open
@@ -72,7 +76,11 @@
 //   x    forget the saved WiFi and restart into the access point
 //   r N  set the reader number, 0 to 999
 //   m N  set the mode: 0 clock, 1 stopwatch, 2 countdown (saved)
-//   k N  for testing: pretend the countdown ends N seconds from now. The
+//   n N  for testing: pretend the New Year comes N seconds from now, with a
+//        20 s celebration; then the real countdown is back by itself
+//   y N  for testing: the whole event night: the New Year N seconds from
+//        now, the 20 s celebration, the reading 40 s after midnight
+//   k N  for testing: pretend the reading starts N seconds from now. The
 //        timer a test kickoff starts is not saved. k 0 ends the test: the
 //        real date is back, and so are the mode and the stopwatch as they
 //        were before the test kickoff. A restart does the same.
@@ -96,6 +104,16 @@
 #include "world_map.h"                      // WORLD_PATH, from 2026-12-04_build_world_map.py
 
 // ---------- display ----------
+// Where the countdown is right now, see cdNow(). Up here because the Arduino build writes the function
+// prototypes above the first function, and a type they use must be known by then.
+struct Cd {
+  int ph;                                   // the part, 0 to 2, see above
+  int a, b;                                 // the two numbers shown
+  long left;                                // seconds until this part ends; in parts 0 and 2 the time counted down
+  int year;                                 // part 1: the year shown
+  bool flash;                               // part 1: still in its flashing start
+  bool kick;                                // the reading starts now, or should have: left = seconds since
+};
 const int PW = 24;                          // pixels per panel side
 const int DW = 2 * PW, DH = PW;             // whole display
 const int NP = PW * PW, NLED = 2 * NP;
@@ -150,27 +168,40 @@ void hsvToRgb(int h, int s, int v, int &r, int &g, int &b) {
 
 // The pattern's color at pixel (x, y) at time t seconds. gx is x measured across both panels as one picture,
 // with the gap between them counted, so a pattern runs straight through the seam.
-void bgColor(int x, int y, float t, int &r, int &g, int &b) {
+// Where each moving term of the patterns is in its cycle, worked out once per frame from the 64 bit
+// microsecond counter. Before 2026-12-07 the patterns took millis() as a float: that loses its fine steps
+// as the clock stays up (64 ms steps after 12 days, coarser than a frame) and jumps when millis() wraps
+// at 49.7 days. H: hue terms, 0 to 256 (hsvToRgb's full turn). A: sine terms, radians, 0 to 2 pi.
+float bgH6, bgH15, bgH40, bgH50, bgA11, bgA17, bgA21, bgA30, bgA50, bgA70, bgA100, bgA130;
+void bgTick() {
+  double t = time_us_64() * 1e-6;             // seconds since power-up; exact to a microsecond for 285 years
+  const double TAU = 6.283185307179586;
+  bgH6 = (float)fmod(t * 6, 256); bgH15 = (float)fmod(t * 15, 256); bgH40 = (float)fmod(t * 40, 256); bgH50 = (float)fmod(t * 50, 256);
+  bgA11 = (float)fmod(t * 0.11, TAU); bgA17 = (float)fmod(t * 0.17, TAU); bgA21 = (float)fmod(t * 0.21, TAU);
+  bgA30 = (float)fmod(t * 0.3, TAU); bgA50 = (float)fmod(t * 0.5, TAU); bgA70 = (float)fmod(t * 0.7, TAU);
+  bgA100 = (float)fmod(t, TAU); bgA130 = (float)fmod(t * 1.3, TAU);
+}
+void bgColor(int x, int y, int &r, int &g, int &b) {
   float gx = x + (x >= PW ? GAP_PX : 0), cx = gx - (DW + GAP_PX - 1) / 2, cy = y - (DH - 1) / 2.0f;
   switch (bgActive) {
     case 1:  // drift: a slow, wide color field
-      hsvToRgb((int)(t * 6 + 40 * sinf(gx * 0.09f + t * 0.21f) + 40 * sinf(y * 0.13f - t * 0.17f)), 255, BG_LEVEL, r, g, b);
+      hsvToRgb((int)(bgH6 + 40 * sinf(gx * 0.09f + bgA21) + 40 * sinf(y * 0.13f - bgA17)), 255, BG_LEVEL, r, g, b);
       break;
     case 2:  // rainbow: diagonal bands
-      hsvToRgb((int)((gx + y) * 6 - t * 40), 255, BG_LEVEL, r, g, b);
+      hsvToRgb((int)((gx + y) * 6 - bgH40), 255, BG_LEVEL, r, g, b);
       break;
     case 3:  // spiral, centered on the seam
-      hsvToRgb((int)(atan2f(cy, cx) * 40.74f + sqrtf(cx * cx + cy * cy) * 8 - t * 50), 255, BG_LEVEL, r, g, b);
+      hsvToRgb((int)(atan2f(cy, cx) * 40.74f + sqrtf(cx * cx + cy * cy) * 8 - bgH50), 255, BG_LEVEL, r, g, b);
       break;
     case 4: {  // plasma
-      float v = sinf(gx * 0.3f + t) + sinf(y * 0.35f - t * 1.3f) + sinf((gx + y) * 0.2f + t * 0.7f);
-      hsvToRgb((int)(v * 40 + t * 15), 255, BG_LEVEL, r, g, b);
+      float v = sinf(gx * 0.3f + bgA100) + sinf(y * 0.35f - bgA130) + sinf((gx + y) * 0.2f + bgA70);
+      hsvToRgb((int)(v * 40 + bgH15), 255, BG_LEVEL, r, g, b);
       break;
     }
     case 5: {  // aurora: green to blue curtains that sway and breathe
-      float w = sinf(gx * 0.22f + 2 * sinf(y * 0.18f + t * 0.5f) + t * 0.3f);
+      float w = sinf(gx * 0.22f + 2 * sinf(y * 0.18f + bgA50) + bgA30);
       float lvl = 0.45f + 0.55f * (0.5f + 0.5f * w) * (0.5f + 0.5f * w);   // never so dim that a digit loses a stroke
-      hsvToRgb((int)(110 + 45 * sinf(gx * 0.07f - t * 0.11f)), 255, (int)(BG_LEVEL * lvl), r, g, b);
+      hsvToRgb((int)(110 + 45 * sinf(gx * 0.07f - bgA11)), 255, (int)(BG_LEVEL * lvl), r, g, b);
       break;
     }
     case BG_SOLID: r = solR; g = solG; b = solB; break;
@@ -216,6 +247,7 @@ uint8_t fbFixed[DH][DW];
 const int DZ_ROWS = DH - READER_Y;
 uint8_t dz[DZ_ROWS][DW][3];
 bool celebOn = false;
+int celebYear = 2027;                       // the year the celebration shows. Set by loop()
 bool celebFlash = false;                    // the digits flash (its first minute); steady after. Set by loop()
 const uint8_t FIXED_COLOR[][3] = {{0, 0, 0}, {255, 180, 0}, {150, 190, 255}, {40, 110, 255}, {255, 255, 255}};   // -, sun or moon or bolt, cloud, rain, snow
 
@@ -447,22 +479,22 @@ void faceCommit(const int8_t (*rc)[6], int n) {
 // The color of pixel (x, y) at time t, at full brightness: black if it is off, else its fixed color, the
 // digit color pattern, or the plain color. showDisplay() dims it for the LEDs; the web page's picture of
 // the display (/px) uses it as it is.
-void pixelColor(int x, int y, float t, int &r, int &g, int &b) {
+void pixelColor(int x, int y, int &r, int &g, int &b) {
   r = g = b = 0;                            // off pixels stay black: the digits are the mask
   if (!fb[y][x]) return;
   if (fbFixed[y][x] == 255) { const uint8_t *c = dz[y - READER_Y][x]; r = c[0]; g = c[1]; b = c[2]; }
   else if (fbFixed[y][x]) { const uint8_t *c = FIXED_COLOR[fbFixed[y][x]]; r = c[0]; g = c[1]; b = c[2]; }
-  else if (bgActive) bgColor(x, y, t, r, g, b);
+  else if (bgActive) bgColor(x, y, r, g, b);
   else { r = colR; g = colG; b = colB; }
 }
 
 void showDisplay() {
-  float t = millis() * 0.001f;
+  bgTick();
   for (int y = 0; y < DH; y++)
     for (int x = 0; x < DW; x++) {
       uint8_t *q = spiBuf + 4 + 4 * ledOf[y][x];
       int r, g, b;
-      pixelColor(x, y, t, r, g, b);
+      pixelColor(x, y, r, g, b);
       r = r * scale / 255; g = g * scale / 255; b = b * scale / 255;
       q[0] = 0xE1;
       q[1] = b;
@@ -544,8 +576,8 @@ void startBootQr() {
 
 uint32_t qrTestUntilMs = 0;                 // serial "q N": show the setup codes for N seconds without leaving WiFi
 
-// New Year celebration (Justin, 2026-12-07): from midnight, for CELEB_S, the four time digits show "2027"
-// (20 on the hours, 27 on the minutes), flashing for the first FLASH_S and steady after that (flashing for
+// New Year celebration (Justin, 2026-12-07): from midnight, for CELEB_S, the four time digits show the new
+// year (2027: 20 on the hours, 27 on the minutes), flashing for the first FLASH_S and steady after that (flashing for
 // the whole half hour was "pretty harsh"), and the rows under them sparkle like confetti: each frame a few pixels light in a
 // random color or white and the rest fade. No reader number meanwhile. Called every CELEB_FRAME_MS by loop().
 const uint32_t CELEB_FRAME_MS = 60;         // leaves time between frames for the web page
@@ -555,7 +587,7 @@ void drawCeleb(uint32_t ms) {
   memset(fb, 0, sizeof(fb));
   memset(fbFixed, 0, sizeof(fbFixed));
   if (!celebFlash || ms % CELEB_FLASH_MS < CELEB_FLASH_ON_MS) {
-    const int d[4] = {2, 0, 2, 7};
+    const int d[4] = {celebYear / 1000 % 10, celebYear / 100 % 10, celebYear / 10 % 10, celebYear % 10};
     for (int k = 0; k < 4; k++) bigDigit(d[k], (k / 2) * PW + (k % 2) * (TIME_W + 2), 0, TIME_W, TIME_H, TIME_T);
   }
   for (int y = 0; y < DZ_ROWS; y++)
@@ -662,6 +694,8 @@ struct Config {
                                             // without a new MAGIC; anything but 1 (never written) reads as 0, 24 hour
   uint8_t trans;                            // digit transition, index into TRANS_NAME. Added 2026-12-05 the same way;
                                             // out of range (never written) reads as 0, Instant
+  uint8_t kickDone;                         // 1 once the countdown has started the reading timer (2027). Added 2026-12-07
+                                            // the same way; anything but 1 reads as 0
 };
 static_assert(sizeof(Config) <= 256, "Config must fit the 256 bytes given to EEPROM.begin()");
 const uint8_t DIM_MAGIC = 0xD1;
@@ -723,9 +757,12 @@ int wxIconOf(int code, bool day) {
 bool wxHavePlace() { return cfg.wxManual || locOk; }
 float wxLat() { return cfg.wxManual ? cfg.wxLat100 / 100.0f : locLat; }
 float wxLon() { return cfg.wxManual ? cfg.wxLon100 / 100.0f : locLon; }
+// serial "i N T": show icon N with T degrees in Clock mode whatever the real reading is; -1 is no test
+int wxTestIcon = -1, wxTestTemp = 0;
 bool wxFresh() { return wxOk && time(nullptr) - wxAtS <= WX_STALE_S; }
 // whole degrees in the unit picked on the page
 int wxTempShown() {
+  if (wxTestIcon >= 0) return wxTestTemp;
   int t10 = cfg.wxUnitC ? wxTempC10 : wxTempC10 * 9 / 5 + 320;
   return (t10 >= 0 ? t10 + 5 : t10 - 5) / 10;
 }
@@ -751,6 +788,7 @@ void loadConfig() {
   if (cfg.font >= N_FONT) cfg.font = 0;
   if (cfg.hour12 != 1) cfg.hour12 = 0;
   if (cfg.trans >= N_TRANS) cfg.trans = 0;
+  if (cfg.kickDone != 1) cfg.kickDone = 0;
   transMode = cfg.trans;
   if (cfg.solMagic != SOL_MAGIC) {            // never picked: white
     cfg.solMagic = SOL_MAGIC;
@@ -848,6 +886,8 @@ void startAccessPoint() {
 }
 
 // ---------- time helpers ----------
+// Whole seconds since power-up, from the 64 bit counter: millis() / 1000 would wrap after 49.7 days
+uint32_t upS() { return (uint32_t)(time_us_64() / 1000000ULL); }
 int32_t activeOffset() { return cfg.tzAuto ? cfg.offsetS : cfg.manualOffsetS; }
 
 // Stopwatch seconds so far. False while it is running on a start time that
@@ -859,7 +899,7 @@ bool swElapsed(uint32_t &out) {
     if (!timeOk) return false;
     out += (uint32_t)time(nullptr) - cfg.swStartS;
   } else {
-    out += millis() / 1000 - cfg.swStartS;
+    out += upS() - cfg.swStartS;
   }
   return true;
 }
@@ -868,61 +908,92 @@ bool swElapsed(uint32_t &out) {
 // power-up counter is moved onto real time, so it survives a power cut.
 void swRebase() {
   if (cfg.swRunning && !cfg.swEpochBasis) {
-    cfg.swStartS = (uint32_t)time(nullptr) - (millis() / 1000 - cfg.swStartS);
+    cfg.swStartS = (uint32_t)time(nullptr) - (upS() - cfg.swStartS);
     cfg.swEpochBasis = 1;
     saveConfig();
   }
 }
 
-// Countdown: the reading starts at 2027-01-01 01:00:00 Chicago time, UTC-06:00 (Justin, 2026-12-07), which is
-// 2027-01-01T07:00:00Z = 1798786800. A fixed moment: the clock's time zone setting does not move it.
-// It extends a New Year's Eve party, so the countdown has three parts (Justin, 2026-12-07):
-//   0  until midnight in Chicago, MID_GAP_S before the reading: the time left to midnight
-//   1  from midnight for CELEB_S: the celebration, see drawCeleb()
-//   2  after that: the time left to the reading, from 30:00 down
+// Countdown (Justin, 2026-12-07): the New Year countdown, every year, in three parts:
+//   0  the time left until the next Jan 1, 00:00 local time (the clock's active UTC offset); for 2027 alone,
+//      00:00 Chicago time instead, whatever the offset is set to
+//   1  from that midnight for CELEB_S: the celebration, see drawCeleb(); then part 0 again for the next year
+//   2  2027 only: after the celebration, the time left to the reading, which extends the New Year's Eve
+//      party. It starts at 2027-01-01 01:00:00 Chicago time, UTC-06:00 = 2027-01-01T07:00:00Z = 1798786800,
+//      a fixed moment that the time zone setting does not move. At that moment the countdown starts the
+//      stopwatch as the reading timer, once (cfg.kickDone), and up to KICKOFF_LATE_S late after a power cut.
 const uint32_t KICKOFF_UTC_S = 1798786800UL;
-uint32_t kickoffTestS = 0;                  // serial k N: a stand-in kickoff, UTC seconds; 0 = the real one
+const uint32_t KICKOFF_LATE_S = 7UL * 86400;
+const uint32_t NY2027_UTC_S = KICKOFF_UTC_S - 3600;   // midnight in Chicago, 2027-01-01T06:00:00Z
+const long CELEB_S = 1800, FLASH_S = 60;
+// Tests, from serial: a stand-in midnight (n N, y N) and a stand-in start of the reading (y N, k N), UTC seconds, 0 = real
+uint32_t testMidS = 0, kickoffTestS = 0;
+int testYear = 0;                           // the year the stand-in midnight begins
+const long TEST_CELEB_S = 20, TEST_FLASH_S = 8, TEST_GAP_S = 40;
 bool testFlipped = false;                   // a test kickoff has happened; cfgBeforeTest holds what it replaced
 
-const long MID_GAP_S = 3600, CELEB_S = 1800, FLASH_S = 60;
-long testGapS = 0, testCelebS = 0, testFlashS = 0;          // the same two for a test kickoff: serial y N sets them, k N leaves them 0 (no midnight part)
-long midGap() { return kickoffTestS ? testGapS : MID_GAP_S; }
-long celebLen() { return kickoffTestS ? testCelebS : CELEB_S; }
-long flashLen() { return kickoffTestS ? testFlashS : FLASH_S; }
-
 uint32_t kickoffUtc() { return kickoffTestS ? kickoffTestS : KICKOFF_UTC_S; }
-
-// Seconds until the kickoff, zero or negative once it has passed. False while there is no network time.
-bool cdRemaining(long &out) {
-  if (!timeOk) return false;
-  out = (long)((int64_t)kickoffUtc() - (int64_t)time(nullptr));
-  return true;
-}
 
 // The two numbers the display shows for rem seconds left (rem > 0): days and hours while a day or more is
 // left, hours and minutes inside the last day, minutes and seconds inside the last hour.
 void cdFace(long rem, int &a, int &b) {
-  if (rem >= 86400) { a = rem / 86400 % 100; b = rem / 3600 % 24; }
+  // 100 days or more (Justin, 2026-12-07): the days alone on all four digits, 0364, no hours. Two digits
+  // of days would read 64 on Jan 2. The longest countdown is 366 days.
+  if (rem >= 100L * 86400) { a = rem / 86400 / 100; b = rem / 86400 % 100; }
+  else if (rem >= 86400) { a = rem / 86400; b = rem / 3600 % 24; }
   else if (rem >= 3600) { a = rem / 3600; b = rem / 60 % 60; }
   else { a = rem / 60; b = rem % 60; }
 }
 
-// Which part of the countdown rem seconds before the reading is in (rem > 0), and the two numbers shown.
-int cdShown(long rem, int &a, int &b) {
-  long g = midGap();
-  if (rem > g) { cdFace(rem - g, a, b); return 0; }
-  if (rem > g - celebLen()) { a = 20; b = 27; return 1; }
-  cdFace(rem, a, b);
-  return 2;
+// Where the countdown is right now (struct Cd, near the top of the file). Needs the network time (timeOk).
+// serial "t N": the countdown alone reads the time shifted so that local midnight, 2028-01-01, is N s away
+// when the command is given. The time zone setting cannot do this: it moves hours, not weeks, and until
+// the 2027 celebration is over the countdown is pinned to Chicago's midnight whatever the zone. 0: no test.
+int64_t cdShiftS = 0;
+// Jan 1, 00:00 of a year, read as local time, in seconds since 1970
+int64_t yearStartS(int y) { return (365LL * (y - 1970) + (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400 - 477) * 86400LL; }
+Cd cdNow() {
+  Cd c = {};
+  // seconds since 1970 in 32 bits without a sign: good to 2106-02-07, as is everything below
+  uint32_t now = (uint32_t)((int64_t)time(nullptr) + cdShiftS);
+  bool pending = kickoffTestS ? true : (!cfg.kickDone && now < KICKOFF_UTC_S + KICKOFF_LATE_S);
+  uint32_t kick = kickoffUtc();
+  if (pending && now >= kick) { c.kick = true; c.left = (long)(now - kick); return c; }
+  // this local year: how far in, and how long to the next
+  time_t local = (time_t)now + activeOffset();
+  struct tm tm;
+  gmtime_r(&local, &tm);
+  int year = tm.tm_year + 1900;
+  long since = tm.tm_yday * 86400L + tm.tm_hour * 3600L + tm.tm_min * 60L + tm.tm_sec;
+  bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+  long toNext = (leap ? 366L : 365L) * 86400L - since;
+  long celeb = CELEB_S, flash = FLASH_S;
+  // 2027 is the reading's year and belongs to Chicago (Justin, 2026-12-07): its midnight is NY2027_UTC_S
+  // whatever the time zone setting. Every other year uses the clock's own local time.
+  if (now < NY2027_UTC_S + (uint32_t)CELEB_S) {
+    if (now < NY2027_UTC_S) { toNext = (long)(NY2027_UTC_S - now); since = celeb; }
+    else { since = (long)(now - NY2027_UTC_S); year = 2027; }
+  } else if (year < 2027) {                 // a zone west of Chicago, still in its 2026: 2027 was already celebrated
+    toNext += 365L * 86400L;
+    since = celeb;
+  }
+  bool readingYear = now >= NY2027_UTC_S;   // part 2 comes only after the 2027 celebration
+  if (testMidS) {
+    celeb = TEST_CELEB_S; flash = TEST_FLASH_S;
+    if (now < testMidS) { toNext = (long)(testMidS - now); since = celeb; readingYear = false; }
+    else { since = (long)(now - testMidS); year = testYear; readingYear = true; }
+  } else if (kickoffTestS) { since = celeb; readingYear = true; }   // k N: straight to the reading countdown
+  if (since < celeb) { c.ph = 1; c.year = year; c.flash = since < flash; c.left = celeb - since; c.a = year / 100; c.b = year % 100; }
+  else if (pending && readingYear) { c.ph = 2; c.left = (long)(kick - now); cdFace(c.left, c.a, c.b); }
+  else { c.ph = 0; c.left = toNext; cdFace(c.left, c.a, c.b); }
+  return c;
 }
 
 // What the two numbers are, for the page
-const char *cdUnit(long rem) {
-  int a, b;
-  int ph = cdShown(rem, a, b);
-  if (ph == 1) return "Happy New Year";
-  long t = ph == 0 ? rem - midGap() : rem;
-  return t >= 86400 ? "days : hours" : t >= 3600 ? "hours : minutes" : "minutes : seconds";
+const char *cdUnit(const Cd &c) {
+  if (c.kick) return "minutes : seconds";
+  if (c.ph == 1) return "Happy New Year";
+  return c.left >= 100L * 86400 ? "days" : c.left >= 86400 ? "days : hours" : c.left >= 3600 ? "hours : minutes" : "minutes : seconds";
 }
 
 // Brightness. Night: Clock mode, night dimming on, the time known, and the local hour inside the night hours.
@@ -966,19 +1037,25 @@ const int16_t OFFSETS_MIN[] = {-720, -660, -600, -570, -540, -480, -420, -360, -
 
 // What the display shows, for the page's script: m mode, t seconds (of the day in clock mode, elapsed in
 // stopwatch mode, left in countdown mode), ok 0 while there is no time to show, run 1 while the stopwatch
-// runs, r the reader number, g and c the countdown's midGap() and celebLen().
+// runs, r the reader number; in countdown mode u is the part (see cdNow) and y the year a celebration shows.
 String stateJson() {
   uint32_t el = 0;
   bool ok = cfg.mode == 1 ? swElapsed(el) : timeOk;
   long t = el;
-  if (cfg.mode == 2 && cdRemaining(t) && t < 0) t = 0;
+  int u = 0, y = 0;
+  if (cfg.mode == 2 && timeOk) {
+    Cd c = cdNow();
+    t = c.kick ? 0 : c.left;
+    u = c.ph;
+    y = c.year;
+  }
   if (cfg.mode == 0 && timeOk) {
     time_t local = time(nullptr) + activeOffset();
     t = (long)(((local % 86400) + 86400) % 86400);
   }
   return "{\"m\":" + String(cfg.mode) + ",\"t\":" + String(t) + ",\"ok\":" + String(ok ? 1 : 0) +
          ",\"run\":" + String(cfg.swRunning ? 1 : 0) + ",\"r\":" + String(cfg.reader) + ",\"h\":" + String(cfg.hour12) +
-         ",\"g\":" + String(midGap()) + ",\"c\":" + String(celebLen()) + "}";
+         ",\"u\":" + String(u) + ",\"y\":" + String(y) + "}";
 }
 
 void handleState() {
@@ -992,12 +1069,12 @@ void handleState() {
 void handlePx() {
   static char out[DW * DH * 6 + 1];
   static const char HEX_DIGIT[] = "0123456789abcdef";
-  float t = millis() * 0.001f;
+  bgTick();
   char *q = out;
   for (int y = 0; y < DH; y++)
     for (int x = 0; x < DW; x++) {
       int c[3];
-      pixelColor(x, y, t, c[0], c[1], c[2]);
+      pixelColor(x, y, c[0], c[1], c[2]);
       for (int k = 0; k < 3; k++) { *q++ = HEX_DIGIT[(c[k] >> 4) & 15]; *q++ = HEX_DIGIT[c[k] & 15]; }
     }
   *q = 0;
@@ -1022,11 +1099,10 @@ void handleReaderPage() {
     if (cfg.hour12) snprintf(now, sizeof(now), "%d:%02d %s", (sod / 3600 + 11) % 12 + 1, sod / 60 % 60, sod >= 43200 ? "PM" : "AM");
     else snprintf(now, sizeof(now), "%02d:%02d", sod / 3600, sod / 60 % 60);
   }
-  long rem = 0;
-  if (cfg.mode == 2 && cdRemaining(rem)) {
-    int a = 0, b = 0;
-    if (rem > 0) cdShown(rem, a, b);
-    snprintf(now, sizeof(now), "%02d:%02d", a, b);
+  Cd cd = {};
+  if (cfg.mode == 2 && timeOk) {
+    cd = cdNow();
+    snprintf(now, sizeof(now), "%02d:%02d", cd.a, cd.b);
   }
   s += String("<h3>") + (cfg.mode == 2 ? "Countdown" : cfg.mode == 1 ? "Stopwatch" : "Clock") +
        "</h3><canvas id=px width=500 height=250 style='width:100%;background:#e4e4e4;border-radius:.5em'></canvas>"
@@ -1049,25 +1125,30 @@ void handleReaderPage() {
   // digits mean days:hours, hours:minutes or minutes:seconds depending on how much time is left
   if (cfg.mode == 2)
     s += String("<p id=unit style='margin:0;color:#666'>") +
-         (rem > 0 ? cdUnit(rem) : "minutes : seconds") + "</p>";
+         (timeOk ? cdUnit(cd) : "") + "</p>";
   if (cfg.mode == 2)
-    s += "<p>First the time left until midnight, Jan 1, 2027, Chicago time (UTC-06:00): days:hours, then hours:minutes "
-         "in the last day, minutes:seconds in the last hour. From midnight to 12:30 AM it shows 2027, flashing for the first minute. Then it counts "
-         "down the last 30 minutes to the reading at 1:00 AM, and at zero the stopwatch starts from 00:00 as the reading timer.</p>";
+    s += "<p>The New Year countdown, every year: the time left until the next Jan 1 at midnight, " +
+         ((uint32_t)time(nullptr) < NY2027_UTC_S ? String("Chicago time (UTC-06:00) for 2027") : offsetLabel(activeOffset())) +
+         ", as days:hours, then hours:minutes in the last day, minutes:seconds in the last hour. From midnight to 12:30 AM "
+         "it shows the new year, flashing for the first minute, then it starts over for the year after." +
+         (!cfg.kickDone && (uint32_t)time(nullptr) < KICKOFF_UTC_S + KICKOFF_LATE_S ?
+            " In 2027, after the celebration it counts down to the reading at 1:00 AM Chicago time, and at zero the "
+            "stopwatch starts from 00:00 as the reading timer." : "") + "</p>";
   // keep the time on the page moving: count in the browser, and ask the clock for its state every 5 s
   s += "<script>var S=" + stateJson() + ",T0=Date.now();"
        "function p2(n){return(n<10?'0':'')+n}"
        "function tick(){var e=document.getElementById('now');if(!S.ok){e.textContent='--:--';return}"
        "var d=Math.floor((Date.now()-T0)/1000),t=S.m==2?Math.max(S.t-d,0):S.t+((S.m==0||S.run)?d:0);"
        "if(S.m==2&&t==0&&!S.z){S.z=1;setTimeout(sync,1500)}"
-       "var q=t;if(S.m==2){if(t>S.g)q=t-S.g;else if(t>S.g-S.c)q=-1}"
-       "if(q<0)e.textContent='20:27';else if(S.m==0){t=t%86400;var H=Math.floor(t/3600),M=p2(Math.floor(t/60)%60);"
+       "var q=S.m==2&&S.u==1?-1:t;"
+       "if(q<0)e.textContent=p2(Math.floor(S.y/100))+':'+p2(S.y%100);else if(S.m==0){t=t%86400;var H=Math.floor(t/3600),M=p2(Math.floor(t/60)%60);"
        "e.textContent=S.h?((H+11)%12+1)+':'+M+(H>=12?' PM':' AM'):p2(H)+':'+M}"
-       "else if(S.m==2&&q>=86400)e.textContent=p2(Math.floor(q/86400)%100)+':'+p2(Math.floor(q/3600)%24);"
+       "else if(S.m==2&&q>=8640000)e.textContent=p2(Math.floor(q/8640000))+p2(Math.floor(q/86400)%100);"
+       "else if(S.m==2&&q>=86400)e.textContent=p2(Math.floor(q/86400))+':'+p2(Math.floor(q/3600)%24);"
        "else if(q<3600)e.textContent=p2(Math.floor(q/60))+':'+p2(q%60);"
        "else e.textContent=p2(Math.floor(q/3600))+':'+p2(Math.floor(q/60)%60);"
        "var u=document.getElementById('unit');"
-       "if(u&&S.m==2)u.textContent=q<0?'Happy New Year':q>=86400?'days : hours':q>=3600?'hours : minutes':'minutes : seconds';"
+       "if(u&&S.m==2)u.textContent=q<0?'Happy New Year':q>=8640000?'days':q>=86400?'days : hours':q>=3600?'hours : minutes':'minutes : seconds';"
        "document.getElementById('rd').textContent=S.r}"
        "function sync(){fetch('/state').then(function(r){return r.json()}).then(function(j){"
        "if(j.m!=S.m||j.run!=S.run||j.h!=S.h){location.reload();return}S=j;T0=Date.now();tick()}).catch(function(){})}"
@@ -1183,6 +1264,13 @@ c.addEventListener('pointercancel',function(){down=false;});
     s += "<option value=" + String(OFFSETS_MIN[k]) + (offS == activeOffset() ? " selected>" : ">") + offsetLabel(offS) + "</option>";
   }
   s += "</select><button>Use this offset</button></form>";
+  // Justin, 2026-12-07: a way to set the zone (and the time, if there is none) without WyoLum. The browser
+  // sends its own UTC offset and time; see handleZone().
+  s += "<form method=post action=/tz onsubmit=\"this.off.value=-new Date().getTimezoneOffset();"
+       "this.epoch.value=Math.round(Date.now()/1000)\"><input type=hidden name=dev value=1><input type=hidden name=off>"
+       "<input type=hidden name=epoch><button>Set from this device</button></form>"
+       "<p style='color:#888;font-size:.9em'>Takes this phone or computer's UTC offset as the manual offset (it will not follow "
+       "daylight saving by itself; press again after a change). Sets the time too, but only while the clock has no network time.</p>";
   // map: a tap picks the whole-hour offset of that 15 degree longitude band (-12 to +12), not the legal zone
   s += "<p>Or tap the map (picks by longitude, no daylight saving):</p>"
        "<svg id=map viewBox='0 0 360 180' style='width:100%;background:#cde;border-radius:.4em;touch-action:manipulation'>"
@@ -1334,7 +1422,7 @@ void handleStopwatch() {
       if (cfg.swStopped) cfg.swAccumS = 0;    // after Stop a new run begins at zero; after Pause it carries on
       cfg.swStopped = 0;
       cfg.swEpochBasis = timeOk;
-      cfg.swStartS = timeOk ? (uint32_t)time(nullptr) : millis() / 1000;
+      cfg.swStartS = timeOk ? (uint32_t)time(nullptr) : upS();
       cfg.swRunning = 1;
     }
   } else if (a == "pause" || a == "stop") {
@@ -1438,6 +1526,29 @@ void handleWx() {
 void handleZone() {
   if (server.arg("auto") == "1") {
     cfg.tzAuto = 1;
+  } else if (server.arg("dev") == "1") {
+    // from the browser: off, its UTC offset in minutes; epoch, its time in seconds since 1970 (UTC)
+    char *end1, *end2;
+    String so = server.arg("off"), se = server.arg("epoch");
+    long m = strtol(so.c_str(), &end1, 10);
+    unsigned long long e = strtoull(se.c_str(), &end2, 10);
+    if (so.length() == 0 || *end1 || m < -720 || m > 840 || m % 15 != 0) {
+      server.send(400, "text/plain", "ERROR: the device sent no usable UTC offset (minutes, -720 to 840, a multiple of 15)");
+      return;
+    }
+    if (se.length() == 0 || *end2 || e < 1600000000ULL || e > 4200000000ULL) {
+      server.send(400, "text/plain", "ERROR: the device sent no usable time (seconds since 1970)");
+      return;
+    }
+    cfg.manualOffsetS = m * 60;
+    cfg.tzAuto = 0;
+    if (!timeOk) {
+      struct timeval tv = {(time_t)e, 0};
+      settimeofday(&tv, nullptr);              // loop() sees the time and moves a running stopwatch onto it
+      Serial.printf("time set from the page's device: %llu s since 1970 (there was no network time)\n", e);
+    } else {
+      Serial.printf("time left on the network time; the page's device is %+lld s from it\n", (long long)e - (long long)time(nullptr));
+    }
   } else {
     long m = server.arg("off").toInt();
     bool known = false;
@@ -1487,7 +1598,8 @@ bool parseOffset(const String &body, int32_t &out) {
 
 // Called by drawFace() in Clock mode. Icon on columns 2 to 8; the temperature and a 2 x 2 degree mark after it.
 void drawWeather() {
-  if (!cfg.wxOn || !wxFresh()) return;
+  if (wxTestIcon < 0 && (!cfg.wxOn || !wxFresh())) return;
+  int wxIcon = wxTestIcon >= 0 ? wxTestIcon : ::wxIcon;
   if (wxIcon >= 0)
     for (int y = 0; y < 5; y++)
       for (int x = 0; x < 7; x++) {
@@ -1695,6 +1807,32 @@ void serialCommand(String line) {
       lastPrint = 0;
       Serial.printf("QR test %s\n", n ? "started" : "ended");
     }
+  } else if (line.startsWith("i ")) {
+    // test: i N T shows weather icon N (0 to 7) with T degrees in Clock mode; i -1 ends it
+    int n = -2, t = 72;
+    int got = sscanf(line.c_str() + 2, "%d %d", &n, &t);
+    if (got < 1 || n < -1 || n >= N_WX_ICON || t < -99 || t > 199) {
+      Serial.printf("ERROR: i takes an icon 0 to %d (or -1 to end) and a temperature -99 to 199\n", N_WX_ICON - 1);
+    } else {
+      wxTestIcon = n;
+      wxTestTemp = t;
+      lastPrint = 0;
+      if (n < 0) Serial.println("weather icon test ended");
+      else Serial.printf("TEST: weather icon %d (%s), %d degrees; i -1 or a restart ends it\n", n, WX_NAME[n], t);
+    }
+  } else if (line.startsWith("t ") && line.length() > 2 && isDigit(line[2])) {
+    // test: t N Y, the countdown reads the time as N s before local midnight, Jan 1 of year Y (2028 if left out)
+    long n = 0;
+    int y = 2028;
+    int got = sscanf(line.c_str() + 2, "%ld %d", &n, &y);
+    if (got < 1 || n < 0 || n > 86400L * 300 || y < 2028 || y > 2105) Serial.println("ERROR: t takes 0 (end) to 25920000 seconds and a year 2028 to 2105");
+    else if (n > 0 && !timeOk) Serial.println("ERROR: no network time yet, so the countdown cannot be shifted");
+    else {
+      cdShiftS = n ? yearStartS(y) - activeOffset() - n - (int64_t)time(nullptr) : 0;
+      lastPrint = 0;
+      if (n) Serial.printf("TEST: the countdown reads the time %lld s ahead: %d comes %ld s from now, local time; t 0 or a restart ends it\n", (long long)cdShiftS, y, n);
+      else Serial.println("countdown back on the real time");
+    }
   } else if (line == "w") {
     leftPanelFirst = !leftPanelFirst;
     buildMap();
@@ -1704,18 +1842,23 @@ void serialCommand(String line) {
     setReader(line.substring(1).toInt(), "serial");
   } else if (line.length() == 3 && line.startsWith("m ") && isDigit(line[2])) {
     setMode(line[2] - '0', "serial");
-  } else if (line.startsWith("y ") && line.length() > 2 && isDigit(line[2])) {
-    // test of the New Year sequence: midnight N s from now, a 20 s celebration (flashing for its first 8 s), the reading 40 s after midnight
+  } else if ((line.startsWith("y ") || line.startsWith("n ")) && line.length() > 2 && isDigit(line[2])) {
+    // tests: n N, the New Year N s from now with a 20 s celebration (8 s flashing), then the real countdown
+    // again; y N, the same and then the reading 40 s after that midnight (the whole event night)
     long n = line.substring(2).toInt();
-    if (n <= 0) Serial.println("ERROR: y needs a number of seconds above 0; k 0 ends a test");
+    bool night = line[0] == 'y';
+    if (n <= 0) Serial.println("ERROR: needs a number of seconds above 0; k 0 ends a test");
     else if (!timeOk) Serial.println("ERROR: no network time yet, so a test midnight cannot be set");
     else {
-      testGapS = 40;
-      testCelebS = 20;
-      testFlashS = 8;
-      kickoffTestS = (uint32_t)time(nullptr) + n + testGapS;
+      time_t local = time(nullptr) + activeOffset();
+      struct tm tm;
+      gmtime_r(&local, &tm);
+      testYear = tm.tm_year + 1900 + 1;
+      testMidS = (uint32_t)time(nullptr) + n;
+      kickoffTestS = night ? testMidS + TEST_GAP_S : 0;
       lastPrint = 0;
-      Serial.printf("TEST: midnight %ld s from now, celebration 20 s (8 s flashing), reading 40 s after midnight; k 0 or a restart puts the real date back\n", n);
+      Serial.printf("TEST: %d comes %ld s from now, celebration 20 s (8 s flashing)%s\n", testYear, n,
+                    night ? ", reading 40 s after midnight; k 0 or a restart puts the real dates back" : ", then the real countdown again");
     }
   } else if (line.startsWith("k ") && line.length() > 2 && isDigit(line[2])) {
     long n = line.substring(2).toInt();
@@ -1723,7 +1866,7 @@ void serialCommand(String line) {
       Serial.println("ERROR: no network time yet, so a test kickoff cannot be set");
     } else {
       kickoffTestS = n > 0 ? (uint32_t)time(nullptr) + n : 0;
-      testGapS = testCelebS = testFlashS = 0;                // a k test has no midnight part
+      testMidS = 0;                             // a k test has no midnight part
       lastPrint = 0;
       if (n == 0 && testFlipped) {              // undo a test kickoff: the mode and the stopwatch as they were
         cfg.mode = cfgBeforeTest.mode;
@@ -1737,10 +1880,10 @@ void serialCommand(String line) {
         Serial.println("test kickoff undone: mode and stopwatch restored");
       }
       if (n > 0) Serial.printf("TEST: the countdown now ends %ld s from now; k 0 or a restart puts the real date back\n", n);
-      else Serial.println("countdown back on the real start, 2027-01-01 01:00 Chicago time (07:00 UTC)");
+      else Serial.println("countdown back on the real dates: the next New Year, local time; the reading 2027-01-01 01:00 Chicago time (07:00 UTC)");
     }
   } else {
-    Serial.printf("ERROR: rejected '%s'; commands are x, r N, m N, k N, y N, w\n", line.c_str());
+    Serial.printf("ERROR: rejected '%s'; commands are x, r N, m N, k N, y N, n N, i N T, t N Y, q N, w\n", line.c_str());
   }
 }
 
@@ -1851,14 +1994,20 @@ void loop() {
                       WiFi.status() == WL_CONNECTED ? "" : "  WIFI DOWN");
       }
     } else if (cfg.mode == 2) {
-      long rem;
-      if (!cdRemaining(rem)) {
+      if (testMidS && !kickoffTestS && (uint32_t)time(nullptr) >= testMidS + TEST_CELEB_S) {
+        testMidS = 0;
+        Serial.println("TEST over: the real countdown is back");
+      }
+      Cd c = {};
+      if (timeOk) c = cdNow();
+      if (!timeOk) {
         Serial.println("countdown --:-- (no time yet)");
         drawFace(-1, 0, cfg.reader);
-      } else if (rem <= 0) {
+      } else if (c.kick) {
         // kickoff: the stopwatch, reset and running from the kickoff moment itself, becomes the reading timer
         bool test = kickoffTestS != 0;
         if (test) { cfgBeforeTest = cfg; testFlipped = true; }
+        else cfg.kickDone = 1;                  // once: after this the countdown just goes on to the next New Year
         cfg.mode = 1;
         cfg.swAccumS = 0;
         cfg.swRunning = 1;
@@ -1866,20 +2015,19 @@ void loop() {
         cfg.swEpochBasis = 1;
         cfg.swStartS = kickoffUtc();
         if (!test) saveConfig();                // a test timer stays out of flash; k 0 undoes it
-        Serial.printf("KICKOFF%s: countdown done, stopwatch started from 00:00 (%ld s ago)%s\n", test ? " (TEST)" : "", -rem,
+        Serial.printf("KICKOFF%s: countdown done, stopwatch started from 00:00 (%ld s ago)%s\n", test ? " (TEST)" : "", c.left,
                       test ? "; send k 0 to end the test" : "");
         kickoffTestS = 0;
+        testMidS = 0;
         drawFace(0, 0, cfg.reader);
-        if (rem < 0) lastPrint = 0;             // picked after the moment: show the timer's real value at once
+        if (c.left > 0) lastPrint = 0;          // picked after the moment: show the timer's real value at once
       } else {
-        int a, b;
-        int ph = cdShown(rem, a, b);
-        if (rem - midGap() >= 100L * 86400) Serial.println("ERROR: more than 99 days left, the display shows the days modulo 100");
-        if (ph == 1) { celebOn = true; celebFlash = midGap() - rem < flashLen(); drawCeleb(ms); }
-        else drawFace(a, b, cfg.reader);
-        Serial.printf("countdown %ldd %02ld:%02ld:%02ld to the reading%s, %s, showing %02d:%02d  reader %ld%s\n", rem / 86400, rem / 3600 % 24,
-                      rem / 60 % 60, rem % 60, kickoffTestS ? " (TEST)" : "",
-                      ph == 0 ? "counting to midnight" : ph == 1 ? "NEW YEAR celebration" : "counting to the reading", a, b, (long)cfg.reader,
+        if (c.ph == 1) { celebOn = true; celebYear = c.year; celebFlash = c.flash; drawCeleb(ms); }
+        else drawFace(c.a, c.b, cfg.reader);
+        Serial.printf("countdown%s: %s, %ldd %02ld:%02ld:%02ld left in it, showing %02d:%02d  reader %ld%s\n",
+                      kickoffTestS || testMidS ? " (TEST)" : "",
+                      c.ph == 0 ? "to the New Year" : c.ph == 1 ? "NEW YEAR celebration" : "to the reading",
+                      c.left / 86400, c.left / 3600 % 24, c.left / 60 % 60, c.left % 60, c.a, c.b, (long)cfg.reader,
                       WiFi.status() == WL_CONNECTED ? "" : "  WIFI DOWN");
       }
     } else if (!timeOk) {

@@ -2,7 +2,7 @@
 
 A large clock and reading timer: two 3 x 3 panels of [ULTiM8x8](https://github.com/wyolum/ultim8x8) LED tiles side by side, 48 x 24 pixels, behind a laser-engraved acrylic face. Each panel is one [ULTiM8x8 carrier board](https://github.com/wyolum/ultim8x8_carrier); a Raspberry Pi Pico 2 W on the first one drives both.
 
-It was built for a marathon reading of *Division Street: America* by Studs Terkel that starts at 1:00 AM Chicago time on Jan 1, 2027: it counts down to that moment, then times the reading and shows the number of the current reader.
+It was built for a marathon reading of *Division Street: America* by Studs Terkel that starts at 1:00 AM Chicago time on Jan 1, 2027: it counts down to the New Year and then to that moment, then times the reading and shows the number of the current reader.
 
 **Status, 2026-12-05:** one clock is built and running. The firmware and the face were written and drawn by an AI assistant (Claude) working with Justin; "I" in the source comments is the assistant.
 
@@ -14,7 +14,7 @@ It was built for a marathon reading of *Division Street: America* by Studs Terke
 
 - **Clock:** time of day from NTP, 24 hour or 12 hour with AM/PM, seconds in small digits, and a small weather block (icon and temperature from [Open-Meteo](https://open-meteo.com)).
 - **Stopwatch:** counts up, survives a power cut. This is the reading timer, with the reader number beside the engraved "Now Reading:".
-- **Countdown:** first to midnight, Jan 1, 2027, Chicago time. From midnight to 12:30 AM it shows 2027, flashing for the first minute, over a sparkling bottom band. Then it counts down the last 30 minutes to the reading at 01:00 Chicago time (07:00 UTC) and turns into the stopwatch.
+- **Countdown:** the New Year countdown, every year: the time left until the next Jan 1 at midnight in the clock's own time zone. With 100 days or more to go it shows the days alone on all four digits (0364); under that, days and hours, then hours and minutes, then minutes and seconds. The one exception is 2027, which is always midnight Chicago time, for the reading. From midnight to 12:30 AM it shows the new year (flashing for the first minute) over a sparkling bottom band, then starts over for the year after. In 2027 only, after the celebration it counts down to the reading at 01:00 Chicago time (07:00 UTC) and turns into the stopwatch.
 - **Web page** served by the clock: a live, pixel for pixel picture of the display (below), mode, reader number, digit font, digit colors, digit change, brightness with night dimming, time zone, weather.
 - **Digit change:** Instant, where a digit just switches, or Odometer, where each changing digit rolls into the next one: up when counting up, down in the countdown, and through every number in between, the shorter way around, when it jumps (Reset, a mode change).
 - **WiFi setup:** with no saved network the panels show two QR codes, one to join the clock's own access point and one to open its setup page.
@@ -49,7 +49,7 @@ Wiring: GP26 is the APA102 clock and GP27 the data, as on the carrier board. The
 - The two OpenSCAD files in `scad/` and `2026-12-04_build_clock_viewer.py` use light box model files that are not in this repo, so they do not build from a fresh clone. The STL in `stl/` and the pictures in `images/` are their output.
 - The Serif and Round digit fonts are 11 x 17 pixel drawings made from the Times New Roman Bold and Arial Rounded Bold fonts installed with macOS; `firmware/2026-12-05_build_digit_fonts.py` needs those font files to run.
 - The time zone map is Natural Earth 110m land data (public domain).
-- In Auto, the UTC offset and the place for the weather come from a WyoLum web service that looks them up from the network's public address. The place is then sent to Open-Meteo, rounded to two decimals, every 20 minutes while the weather block is on.
+- In Auto, the UTC offset and the place for the weather come from a WyoLum web service that looks them up from the network's public address. The place is then sent to Open-Meteo, rounded to two decimals, every 20 minutes while the weather block is on. Without that service the clock keeps its last offset; "Set from this device" on the page takes the offset from the phone or computer showing the page instead, and sets the time too if the clock has no network time.
 - Nothing here has been run for long: the first full build was on 2026-12-05.
 
 ## License
