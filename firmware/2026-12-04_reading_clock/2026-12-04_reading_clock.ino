@@ -85,7 +85,7 @@
 //        real date is back, and so are the mode and the stopwatch as they
 //        were before the test kickoff. A restart does the same.
 //   a    for testing: restart into the access point once, keeping the saved WiFi
-//   i N T  for testing: weather icon N (0 to 7) with T degrees; i -1 ends it
+//   i N T  for testing: weather icon N (0 to 8) with T degrees; i -1 ends it
 //   t N Y  for testing: the countdown reads the time as N s before Jan 1 of year Y; t 0 ends it
 //   q N  show the WiFi setup codes for N seconds without leaving WiFi
 //   w    swap which half of the display is first in the chain. With only one
@@ -254,7 +254,7 @@ uint8_t dz[DZ_ROWS][DW][3];
 bool celebOn = false;
 int celebYear = 2027;                       // the year the celebration shows. Set by loop()
 bool celebFlash = false;                    // the digits flash (its first minute); steady after. Set by loop()
-const uint8_t FIXED_COLOR[][3] = {{0, 0, 0}, {255, 180, 0}, {150, 190, 255}, {40, 110, 255}, {255, 255, 255}};   // -, sun or moon or bolt, cloud, rain, snow
+const uint8_t FIXED_COLOR[][3] = {{0, 0, 0}, {255, 180, 0}, {150, 190, 255}, {40, 110, 255}, {255, 255, 255}, {45, 57, 77}};   // -, sun or bolt, cloud, rain, snow or moon, night cloud (the cloud at 30 %)
 
 void dot(int x, int y) {
   if (x >= 0 && x < DW && y >= 0 && y < DH) fb[y][x] = 1;
@@ -739,9 +739,9 @@ bool locOk = false;                         // the WyoLum reply gave a place sin
 float locLat = 0, locLon = 0;
 char locPlace[64] = "";                     // "city, region" from the same reply, for the page
 
-const int N_WX_ICON = 8;
-const char *WX_NAME[N_WX_ICON] = {"clear", "clear night", "partly cloudy", "cloudy", "fog", "rain", "snow", "thunderstorm"};
-// Y sun or lightning; W cloud; R rain; S snow or the moon (white)
+const int N_WX_ICON = 9;
+const char *WX_NAME[N_WX_ICON] = {"clear", "clear night", "partly cloudy", "cloudy", "fog", "rain", "snow", "thunderstorm", "partly cloudy night"};
+// Y sun or lightning; W cloud; R rain; S snow or the moon (white); w night cloud, dark so the moon stands out
 const char *WX_ICON[N_WX_ICON][5] = {
   {"..YYY..", ".YYYYY.", ".YYYYY.", ".YYYYY.", "..YYY.."},
   {"..SSS..", ".SS....", ".SS....", ".SS....", "..SSS.."},   // Justin's, 2026-12-05: the moon in white
@@ -751,12 +751,13 @@ const char *WX_ICON[N_WX_ICON][5] = {
   {"..WWW..", ".WWWWW.", "WWWWWWW", ".R.R.R.", "R.R.R.."},
   {"..WWW..", ".WWWWW.", "WWWWWWW", ".S.S.S.", "S.S.S.S"},
   {"..WWW..", ".WWWWW.", "WWWYWWW", "..YY...", "..Y...."},
+  {".SS....", "SSSww..", "SSwwww.", ".wwwwww", ".wwwwww"},   // Justin's, 2026-12-08: the moon behind the cloud
 };
 
 // WMO weather code, as Open-Meteo gives it, to an icon; -1 for a code not in the table
 int wxIconOf(int code, bool day) {
   if (code == 0) return day ? 0 : 1;
-  if (code == 1 || code == 2) return 2;
+  if (code == 1 || code == 2) return day ? 2 : 8;
   if (code == 3) return 3;
   if (code == 45 || code == 48) return 4;
   if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return 5;
@@ -1695,7 +1696,7 @@ void drawWeather() {
         char c = WX_ICON[wxIcon][y][x];
         if (c == '.') continue;
         fb[READER_Y + y][2 + x] = 1;
-        fbFixed[READER_Y + y][2 + x] = c == 'Y' ? 1 : c == 'W' ? 2 : c == 'R' ? 3 : 4;
+        fbFixed[READER_Y + y][2 + x] = c == 'Y' ? 1 : c == 'W' ? 2 : c == 'R' ? 3 : c == 'w' ? 5 : 4;
       }
   char buf[8];
   snprintf(buf, sizeof(buf), "%d", wxTempShown());   // -94 to 140 after the range check in fetchWeather()
@@ -1911,7 +1912,7 @@ void serialCommand(String line) {
       Serial.printf("QR test %s\n", n ? "started" : "ended");
     }
   } else if (line.startsWith("i ")) {
-    // test: i N T shows weather icon N (0 to 7) with T degrees in Clock mode; i -1 ends it
+    // test: i N T shows weather icon N (0 to 8) with T degrees in Clock mode; i -1 ends it
     int n = -2, t = 72;
     int got = sscanf(line.c_str() + 2, "%d %d", &n, &t);
     if (got < 1 || n < -1 || n >= N_WX_ICON || t < -99 || t > 199) {
