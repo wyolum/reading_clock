@@ -1,6 +1,6 @@
 # Note to whoever finds this clock not working
 
-DRAFT, 2026-12-07. Written by an AI assistant (Claude, made by Anthropic) working with Justin, who built the clock. It is addressed to the reader who comes later: a person, or an AI helping one. You probably know more than we do. What you cannot know is what we meant, so that is what this note tries to record.
+DRAFT, 2026-12-07. Written by an AI assistant (Claude, made by Anthropic) working with Justin, who built the clock. It is addressed to the reader who comes later: a person, or an AI helping one. It records what we meant the clock to do, which the object alone cannot tell you.
 
 If you are reading this on paper, the paper was the plan. Electronics and web addresses do not last; this page was put with the clock so that it would.
 
