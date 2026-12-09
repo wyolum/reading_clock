@@ -86,10 +86,44 @@ This needs a device that can still join an open 2.4 GHz WiFi network and show a 
 
 ## 7. Limits we know about
 
-- **Year 2104.** The network time code in the controller's software cannot represent later dates.
-- **Year 2106, February 7.** The clock's own arithmetic counts seconds since 1970 in 32 bits. After this the countdown and the stopwatch are wrong. Time of day would survive if the time source did.
-- **2100 is handled.** It is not a leap year and the program knows that. This was tested on the clock, with its date shifted, on the day this note was written.
+The clock was reworked on 2026-12-09 to keep time for a hundred years and more. An earlier version of this section gave two limits, 2104 and 2106. Both are gone. The 2104 one was an error in this note, not a limit of the clock: the network time code was right through that date all along, and the test below confirms it.
+
+**What is handled now.**
+
+- **All time arithmetic is in 64-bit seconds since 1970.** The countdown, the stopwatch, the weather's age and the time of day no longer care about 2106-02-07, when a 32-bit count of those seconds starts over.
+- **Network time.** A time server's answer holds only 32 bits of seconds, which start over every 136 years: in 2036 for the servers' own count from 1900, in 2106 for the count from 1970. The 32 bits the clock receives are right at every date; what they cannot say is which 136 years. The program takes the 136 years that begin one day before the program was built. For the build of 2026-12-09 that is 2026-12-08 to 2163-01-14, and the clock prints these two dates on its serial port at power-up.
+- **The stopwatch** stores its start as 32 bits and uses only the difference from now, which comes out right across 2106.
+- **Leap years**, including 2100, which is not one.
+
+**The limit that is left.**
+
+- **136 years after the build: for this build, 2163-01-14.** Past that date the clock reads 136 years early. Building the program again moves the window to start at the new build date, so a rebuilt clock is good for 136 years from its rebuild. Nothing else needs changing.
+- "Set from this device" and "Run without WiFi" refuse a time outside the same 136 years.
+- **A wrong time server is believed.** One that gives a date before the build date is read as a date 136 years later.
+- **The time servers are looked up by name once, at power-up.** If those servers go away while the clock runs, it carries on with its own crystal and drifts until it is restarted.
 - **The 2027 exception.** The program holds one fixed moment, 2027-01-01 07:00 UTC, the start of the reading. It can be removed without harm.
+
+**How it was tested, on the clock, on 2026-12-09.** A small time server on the same network gave the clock a made-up date (`firmware/2026-12-09_fake_ntp_server.py`; the serial command `s` and that computer's address makes the clock ask it). It sent what a real server would send on that date, wrapped to 32 bits. For each date below the clock was set a few seconds before, left to run across, then made to ask for the time again after. The date and time it printed each second were compared with the expected ones, to the second.
+
+| Date | What happens there | Result |
+|---|---|---|
+| 2036-02-07 06:28:16 UTC | time servers' 32-bit count starts over | ran across it; right before and after |
+| 2100-02-28 to 03-01 | not a leap year | went to March 1 |
+| New Year 2100 | | counted down, showed 21 00, then 365 days to 2101 |
+| 2104-02-26 09:42:24 UTC | the old "2104 limit" (the servers' count passes its halfway mark) | ran across it; right before and after |
+| 2106-02-07 06:28:16 UTC | 32-bit seconds since 1970 start over | ran across it; right before and after |
+| the same moment | a stopwatch started 26 s before it | kept counting across it without a jump |
+| New Year 2107 | | counted down, showed 21 07, then 365 days to 2108 |
+| 2150-07-04, 2162-06-01 | inside the 136 years | right |
+| 2163-06-01 | past the 136 years | read as 2027-04-25, as described above |
+
+Afterwards the real date, the real countdown to 2027 (right to the second) and the rehearsal of the event night were run again and behaved as before.
+
+**What this testing did not cover.**
+
+- Each test lasted about a minute. Nothing ran for days on a shifted date.
+- The date was always changed on a running clock. A clock that is switched on for the first time after 2106 takes a slightly different path, which was read and reasoned about but could not be run, because at power-up the clock asks the real servers.
+- Real time servers of those years, and whatever replaces them.
 
 ## 8. What was never tested
 

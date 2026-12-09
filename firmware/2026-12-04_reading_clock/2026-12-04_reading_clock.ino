@@ -87,6 +87,8 @@
 //   a    for testing: restart into the access point once, keeping the saved WiFi
 //   i N T  for testing: weather icon N (0 to 8) with T degrees; i -1 ends it
 //   t N Y  for testing: the countdown reads the time as N s before Jan 1 of year Y; t 0 ends it
+//   s A.B.C.D  for testing: take the network time from the time server at that address (one that
+//          gives a made-up date) so the whole clock lives on that date; s 0 goes back to the real servers
 //   q N  show the WiFi setup codes for N seconds without leaving WiFi
 //   w    swap which half of the display is first in the chain. With only one
 //        panel connected it shows the hours half; after w, the minutes and
@@ -656,6 +658,7 @@ const uint32_t NTP_WAIT_MS = 30000;
 const uint32_t OFFSET_REFRESH_MS = 86400000UL;  // fetch the offset again once a day (Justin, 2026-12-05: "once a day and on boot"; was hourly)
 const uint32_t OFFSET_RETRY_MS = 30000;     // after a failed fetch
 const int READER_MAX = 999;
+const int64_t ERA_S = 4294967296LL;         // 2^32 s: how far the 32 bit network time reaches, see nowS()
 
 // Saved settings. MAGIC changes whenever this layout does.
 const uint32_t MAGIC = 0x52434C32;          // "RCL2"
@@ -671,7 +674,8 @@ struct Config {
   uint8_t swRunning;
   uint8_t swEpochBasis;                     // 1: swStartS is UTC seconds, 0: seconds since this power-up
   uint32_t swAccumS;                        // stopwatch seconds counted before the last start
-  uint32_t swStartS;                        // when it was last started
+  uint32_t swStartS;                        // when it was last started: the low 32 bits of the seconds. Enough, as
+                                            // only its difference from now is used, and that is right mod 2^32
   uint8_t bg;                               // pattern behind the digits, index into BG_NAME. Added 2026-12-04 at the
                                             // end without a new MAGIC, so saved WiFi settings survive; loadConfig
                                             // treats a value out of range (never written) as 0
@@ -733,7 +737,7 @@ Config cfgBeforeTest;
 // WX_REFRESH_S; a reading older than WX_STALE_S is not shown.
 const long WX_REFRESH_S = 20 * 60, WX_RETRY_S = 2 * 60, WX_STALE_S = 2 * 3600;
 bool wxOk = false;                          // a reading has been fetched since power-up (it may be stale)
-time_t wxAtS = 0, wxNextS = 0;              // when it was fetched; when to fetch next (0: as soon as possible)
+int64_t wxAtS = 0, wxNextS = 0;             // when it was fetched; when to fetch next (0: as soon as possible)
 int wxTempC10 = 0, wxIcon = -1;             // tenths of a degree C; index into WX_ICON, -1 none
 bool locOk = false;                         // the WyoLum reply gave a place since power-up
 float locLat = 0, locLon = 0;
@@ -771,7 +775,7 @@ float wxLat() { return cfg.wxManual ? cfg.wxLat100 / 100.0f : locLat; }
 float wxLon() { return cfg.wxManual ? cfg.wxLon100 / 100.0f : locLon; }
 // serial "i N T": show icon N with T degrees in Clock mode whatever the real reading is; -1 is no test
 int wxTestIcon = -1, wxTestTemp = 0;
-bool wxFresh() { return wxOk && time(nullptr) - wxAtS <= WX_STALE_S; }
+bool wxFresh() { return wxOk && nowS() - wxAtS <= WX_STALE_S; }
 // whole degrees in the unit picked on the page
 int wxTempShown() {
   if (wxTestIcon >= 0) return wxTestTemp;
@@ -893,8 +897,9 @@ bool deviceTime(long &m, unsigned long long &e) {
     server.send(400, "text/plain", "ERROR: the device sent no usable UTC offset (minutes, -720 to 840, a multiple of 15)");
     return false;
   }
-  if (se.length() == 0 || *end2 || e < 1600000000ULL || e > 4200000000ULL) {
-    server.send(400, "text/plain", "ERROR: the device sent no usable time (seconds since 1970)");
+  // the same window nowS() reads times in: from a day before this firmware was built, for 2^32 s (136 years)
+  if (se.length() == 0 || *end2 || e < (unsigned long long)buildS() || e >= (unsigned long long)(buildS() + ERA_S)) {
+    server.send(400, "text/plain", "ERROR: the device sent no usable time (seconds since 1970, from this firmware's build date to 136 years after it)");
     return false;
   }
   return true;
@@ -960,6 +965,49 @@ void startAccessPoint() {
 // ---------- time helpers ----------
 // Whole seconds since power-up, from the 64 bit counter: millis() / 1000 would wrap after 49.7 days
 uint32_t upS() { return (uint32_t)(time_us_64() / 1000000ULL); }
+
+// Seconds since 1970 in 64 bits (2026-12-09, the hundred year clock). All the time math below uses nowS().
+// The network time code (lwIP SNTP) keeps only 32 bits of seconds: it gives the core (NTP seconds - 2208988800)
+// mod 2^32, which is the low 32 bits of the seconds since 1970 in every NTP era, since an NTP era is 2^32 s
+// long too. So neither the NTP rollover of 2036-02-07 nor the half-era mark of 2104 changes those 32 bits,
+// and the only thing missing is the high part: after 2106-02-07 06:28:16 UTC the core's clock restarts at
+// 1970. nowS() puts the high part back by taking the one moment with those low 32 bits that lies in the
+// 2^32 s (136 years) starting a day before this firmware was built. A clock set from a phone or computer
+// (64 bits from the start) reads the same through it.
+// Jan 1, 00:00 of a year, read as local time, in seconds since 1970
+int64_t yearStartS(int y) { return (365LL * (y - 1970) + (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400 - 477) * 86400LL; }
+// When this firmware was compiled, less a day (the compiler's date is the builder's local time), since 1970
+int64_t buildS() {
+  static int64_t b = 0;
+  if (b) return b;
+  const char *d = __DATE__, *t = __TIME__;  // "Dec  9 2026", "07:15:02"
+  const char *MON = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  const int CUM[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+  int mon = 0;
+  while (mon < 12 && strncmp(d, MON + 3 * mon, 3) != 0) mon++;
+  int day = atoi(d + 4), y = atoi(d + 7);
+  if (mon == 12 || day < 1 || day > 31 || y < 2026) {
+    Serial.printf("ERROR: cannot read the build date '%s'; dates are read as 2026-12-08 or later\n", d);
+    b = 1796688000LL;                       // 2026-12-08T00:00:00Z
+    return b;
+  }
+  bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+  b = yearStartS(y) + (CUM[mon] + (leap && mon > 1 ? 1 : 0) + day - 1) * 86400LL + atoi(t) * 3600L + atoi(t + 3) * 60L + atoi(t + 6) - 86400LL;
+  return b;
+}
+// The moment in [buildS(), buildS() + 2^32 s) whose seconds since 1970 end in these 32 bits
+int64_t unfoldS(uint32_t lo) { return buildS() + (uint32_t)(lo - (uint32_t)buildS()); }
+int64_t nowS() { return unfoldS((uint32_t)time(nullptr)); }
+// Has anything set the clock since power-up? The core keeps the time as the microseconds since power-up plus
+// an offset that is 0 until the network time or a phone sets it, so until then the time is the uptime. (After
+// 2106 a size test like "later than 2020" no longer works on the 32 bits the network time gives.) It would
+// misread only if the clock was set within 2 s of a multiple of 2^32 s since 1970, counted from its power-up.
+bool clockSet() {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  int64_t d = (int64_t)tv.tv_sec - (int64_t)(time_us_64() / 1000000ULL);
+  return d > 2 || d < -2;
+}
 int32_t activeOffset() { return offline ? offlineOffS : cfg.tzAuto ? cfg.offsetS : cfg.manualOffsetS; }
 
 // Stopwatch seconds so far. False while it is running on a start time that
@@ -969,7 +1017,7 @@ bool swElapsed(uint32_t &out) {
   if (!cfg.swRunning) return true;
   if (cfg.swEpochBasis) {
     if (!timeOk) return false;
-    out += (uint32_t)time(nullptr) - cfg.swStartS;
+    out += (uint32_t)nowS() - cfg.swStartS;   // the low 32 bits of both: the difference is right across 2106 too
   } else {
     out += upS() - cfg.swStartS;
   }
@@ -980,7 +1028,7 @@ bool swElapsed(uint32_t &out) {
 // power-up counter is moved onto real time, so it survives a power cut.
 void swRebase() {
   if (cfg.swRunning && !cfg.swEpochBasis) {
-    cfg.swStartS = (uint32_t)time(nullptr) - (upS() - cfg.swStartS);
+    cfg.swStartS = (uint32_t)nowS() - (upS() - cfg.swStartS);
     cfg.swEpochBasis = 1;
     saveConfig();
   }
@@ -994,17 +1042,17 @@ void swRebase() {
 //      party. It starts at 2027-01-01 01:00:00 Chicago time, UTC-06:00 = 2027-01-01T07:00:00Z = 1798786800,
 //      a fixed moment that the time zone setting does not move. At that moment the countdown starts the
 //      stopwatch as the reading timer, once (cfg.kickDone), and up to KICKOFF_LATE_S late after a power cut.
-const uint32_t KICKOFF_UTC_S = 1798786800UL;
-const uint32_t KICKOFF_LATE_S = 7UL * 86400;
-const uint32_t NY2027_UTC_S = KICKOFF_UTC_S - 3600;   // midnight in Chicago, 2027-01-01T06:00:00Z
+const int64_t KICKOFF_UTC_S = 1798786800LL;
+const int64_t KICKOFF_LATE_S = 7LL * 86400;
+const int64_t NY2027_UTC_S = KICKOFF_UTC_S - 3600;   // midnight in Chicago, 2027-01-01T06:00:00Z
 const long CELEB_S = 1800, FLASH_S = 60;
 // Tests, from serial: a stand-in midnight (n N, y N) and a stand-in start of the reading (y N, k N), UTC seconds, 0 = real
-uint32_t testMidS = 0, kickoffTestS = 0;
+int64_t testMidS = 0, kickoffTestS = 0;
 int testYear = 0;                           // the year the stand-in midnight begins
 const long TEST_CELEB_S = 20, TEST_FLASH_S = 8, TEST_GAP_S = 40;
 bool testFlipped = false;                   // a test kickoff has happened; cfgBeforeTest holds what it replaced
 
-uint32_t kickoffUtc() { return kickoffTestS ? kickoffTestS : KICKOFF_UTC_S; }
+int64_t kickoffUtc() { return kickoffTestS ? kickoffTestS : KICKOFF_UTC_S; }
 
 // The two numbers the display shows for rem seconds left (rem > 0): days and hours while a day or more is
 // left, hours and minutes inside the last day, minutes and seconds inside the last hour.
@@ -1022,17 +1070,14 @@ void cdFace(long rem, int &a, int &b) {
 // when the command is given. The time zone setting cannot do this: it moves hours, not weeks, and until
 // the 2027 celebration is over the countdown is pinned to Chicago's midnight whatever the zone. 0: no test.
 int64_t cdShiftS = 0;
-// Jan 1, 00:00 of a year, read as local time, in seconds since 1970
-int64_t yearStartS(int y) { return (365LL * (y - 1970) + (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400 - 477) * 86400LL; }
 Cd cdNow() {
   Cd c = {};
-  // seconds since 1970 in 32 bits without a sign: good to 2106-02-07, as is everything below
-  uint32_t now = (uint32_t)((int64_t)time(nullptr) + cdShiftS);
+  int64_t now = nowS() + cdShiftS;          // seconds since 1970 in 64 bits, as is everything below
   bool pending = kickoffTestS ? true : (!cfg.kickDone && now < KICKOFF_UTC_S + KICKOFF_LATE_S);
-  uint32_t kick = kickoffUtc();
+  int64_t kick = kickoffUtc();
   if (pending && now >= kick) { c.kick = true; c.left = (long)(now - kick); return c; }
   // this local year: how far in, and how long to the next
-  time_t local = (time_t)now + activeOffset();
+  time_t local = (time_t)(now + activeOffset());
   struct tm tm;
   gmtime_r(&local, &tm);
   int year = tm.tm_year + 1900;
@@ -1042,7 +1087,7 @@ Cd cdNow() {
   long celeb = CELEB_S, flash = FLASH_S;
   // 2027 is the reading's year and belongs to Chicago (Justin, 2026-12-07): its midnight is NY2027_UTC_S
   // whatever the time zone setting. Every other year uses the clock's own local time.
-  if (now < NY2027_UTC_S + (uint32_t)CELEB_S) {
+  if (now < NY2027_UTC_S + CELEB_S) {
     if (now < NY2027_UTC_S) { toNext = (long)(NY2027_UTC_S - now); since = celeb; }
     else { since = (long)(now - NY2027_UTC_S); year = 2027; }
   } else if (year < 2027) {                 // a zone west of Chicago, still in its 2026: 2027 was already celebrated
@@ -1071,7 +1116,7 @@ const char *cdUnit(const Cd &c) {
 // Brightness. Night: Clock mode, night dimming on, the time known, and the local hour inside the night hours.
 bool isNight() {
   if (cfg.mode != 0 || !cfg.nightAuto || !timeOk || cfg.nightFrom == cfg.nightTo) return false;
-  time_t local = time(nullptr) + activeOffset();
+  time_t local = (time_t)(nowS() + activeOffset());
   int h = (int)(((local % 86400) + 86400) % 86400) / 3600;
   return cfg.nightFrom < cfg.nightTo ? (h >= cfg.nightFrom && h < cfg.nightTo) : (h >= cfg.nightFrom || h < cfg.nightTo);
 }
@@ -1122,7 +1167,7 @@ String stateJson() {
     y = c.year;
   }
   if (cfg.mode == 0 && timeOk) {
-    time_t local = time(nullptr) + activeOffset();
+    time_t local = (time_t)(nowS() + activeOffset());
     t = (long)(((local % 86400) + 86400) % 86400);
   }
   return "{\"m\":" + String(cfg.mode) + ",\"t\":" + String(t) + ",\"ok\":" + String(ok ? 1 : 0) +
@@ -1170,7 +1215,7 @@ void handleReaderPage() {
     else snprintf(now, sizeof(now), "%02lu:%02lu", (unsigned long)(el / 3600), (unsigned long)(el / 60 % 60));
   }
   if (cfg.mode == 0 && timeOk) {
-    time_t local = time(nullptr) + activeOffset();
+    time_t local = (time_t)(nowS() + activeOffset());
     int sod = (int)(((local % 86400) + 86400) % 86400);
     if (cfg.hour12) snprintf(now, sizeof(now), "%d:%02d %s", (sod / 3600 + 11) % 12 + 1, sod / 60 % 60, sod >= 43200 ? "PM" : "AM");
     else snprintf(now, sizeof(now), "%02d:%02d", sod / 3600, sod / 60 % 60);
@@ -1204,10 +1249,10 @@ void handleReaderPage() {
          (timeOk ? cdUnit(cd) : "") + "</p>";
   if (cfg.mode == 2)
     s += "<p>The New Year countdown, every year: the time left until the next Jan 1 at midnight, " +
-         ((uint32_t)time(nullptr) < NY2027_UTC_S ? String("Chicago time (UTC-06:00) for 2027") : offsetLabel(activeOffset())) +
+         (nowS() < NY2027_UTC_S ? String("Chicago time (UTC-06:00) for 2027") : offsetLabel(activeOffset())) +
          ", as days:hours, then hours:minutes in the last day, minutes:seconds in the last hour. From midnight to 12:30 AM "
          "it shows the new year, flashing for the first minute, then it starts over for the year after." +
-         (!cfg.kickDone && (uint32_t)time(nullptr) < KICKOFF_UTC_S + KICKOFF_LATE_S ?
+         (!cfg.kickDone && nowS() < KICKOFF_UTC_S + KICKOFF_LATE_S ?
             " In 2027, after the celebration it counts down to the reading at 1:00 AM Chicago time, and at zero the "
             "stopwatch starts from 00:00 as the reading timer." : "") + "</p>";
   // keep the time on the page moving: count in the browser, and ask the clock for its state every 5 s
@@ -1319,7 +1364,7 @@ c.addEventListener('pointercancel',function(){down=false;});
       if (!wxHavePlace()) now = "no place yet (waiting for the WyoLum reply)";
       else if (!wxOk) now = cfg.mode == 0 ? "no reading yet" : "no reading yet (fetched in Clock mode only)";
       else now = String(wxTempShown()) + "&deg;" + (cfg.wxUnitC ? "C" : "F") + (wxIcon >= 0 ? String(", ") + WX_NAME[wxIcon] : String("")) +
-                 ", read " + String((long)((time(nullptr) - wxAtS) / 60)) + " min ago" + (wxFresh() ? "" : " (too old, not shown)");
+                 ", read " + String((long)((nowS() - wxAtS) / 60)) + " min ago" + (wxFresh() ? "" : " (too old, not shown)");
     }
     String place = !wxHavePlace() ? String("not known yet") : String(wxLat(), 2) + ", " + String(wxLon(), 2);
     if (!cfg.wxManual && locOk && locPlace[0]) place = htmlEscape(locPlace) + " (" + place + ")";
@@ -1498,7 +1543,7 @@ void handleStopwatch() {
       if (cfg.swStopped) cfg.swAccumS = 0;    // after Stop a new run begins at zero; after Pause it carries on
       cfg.swStopped = 0;
       cfg.swEpochBasis = timeOk;
-      cfg.swStartS = timeOk ? (uint32_t)time(nullptr) : upS();
+      cfg.swStartS = timeOk ? (uint32_t)nowS() : upS();
       cfg.swRunning = 1;
     }
   } else if (a == "pause" || a == "stop") {
@@ -1637,7 +1682,7 @@ void handleZone() {
       settimeofday(&tv, nullptr);              // loop() sees the time and moves a running stopwatch onto it
       Serial.printf("time set from the page's device: %llu s since 1970 (there was no network time)\n", e);
     } else {
-      Serial.printf("time left on the network time; the page's device is %+lld s from it\n", (long long)e - (long long)time(nullptr));
+      Serial.printf("time left on the network time; the page's device is %+lld s from it\n", (long long)e - (long long)nowS());
     }
   } else {
     long m = server.arg("off").toInt();
@@ -1787,7 +1832,7 @@ void fetchWeather() {
       } else {
         ok = true;
         wxOk = true;
-        wxAtS = time(nullptr);
+        wxAtS = nowS();
         wxTempC10 = (int)lroundf(t * 10);
         wxIcon = wxIconOf((int)wc, day > 0.5f);
         if (wxIcon < 0) Serial.printf("ERROR: weather code %d is not in the icon table; the temperature shows without an icon\n", (int)wc);
@@ -1798,7 +1843,7 @@ void fetchWeather() {
     }
     http.end();
   }
-  wxNextS = time(nullptr) + (ok ? WX_REFRESH_S : WX_RETRY_S);
+  wxNextS = nowS() + (ok ? WX_REFRESH_S : WX_RETRY_S);
 }
 
 void fetchOffset() {
@@ -1871,8 +1916,8 @@ void clockRoutes() {
 void startClock() {
   NTP.begin("pool.ntp.org", "time.nist.gov");
   uint32_t t0 = millis();
-  while (time(nullptr) < 1600000000 && millis() - t0 < NTP_WAIT_MS) delay(200);
-  timeOk = time(nullptr) >= 1600000000;
+  while (!clockSet() && millis() - t0 < NTP_WAIT_MS) delay(200);
+  timeOk = clockSet();
   if (timeOk) swRebase();
   if (!timeOk) Serial.println("ERROR: no NTP time yet; it keeps trying in the background");
   fetchOffset();
@@ -1929,13 +1974,30 @@ void serialCommand(String line) {
     long n = 0;
     int y = 2028;
     int got = sscanf(line.c_str() + 2, "%ld %d", &n, &y);
-    if (got < 1 || n < 0 || n > 86400L * 300 || y < 2028 || y > 2105) Serial.println("ERROR: t takes 0 (end) to 25920000 seconds and a year 2028 to 2105");
+    if (got < 1 || n < 0 || n > 86400L * 300 || y < 2028 || y > 2160) Serial.println("ERROR: t takes 0 (end) to 25920000 seconds and a year 2028 to 2160");
     else if (n > 0 && !timeOk) Serial.println("ERROR: no network time yet, so the countdown cannot be shifted");
     else {
-      cdShiftS = n ? yearStartS(y) - activeOffset() - n - (int64_t)time(nullptr) : 0;
+      cdShiftS = n ? yearStartS(y) - activeOffset() - n - nowS() : 0;
       lastPrint = 0;
       if (n) Serial.printf("TEST: the countdown reads the time %lld s ahead: %d comes %ld s from now, local time; t 0 or a restart ends it\n", (long long)cdShiftS, y, n);
       else Serial.println("countdown back on the real time");
+    }
+  } else if (line.startsWith("s ") && line.length() > 2) {
+    // test: the network time from one named server, or (s 0) from the real ones again. Each use asks the
+    // server at once, within about 5 s. Whatever was timed on the old date (the stopwatch, the weather's age)
+    // is wrong afterwards; a restart clears all of it.
+    IPAddress ip;
+    String a = line.substring(2);
+    if (apMode || offline) Serial.println("ERROR: s needs the clock on a WiFi network");
+    else if (a == "0") {
+      NTP.begin("pool.ntp.org", "time.nist.gov");
+      lastPrint = 0;
+      Serial.println("network time asked of the real servers again");
+    } else if (!ip.fromString(a)) Serial.println("ERROR: s takes an address like 192.168.1.20, or 0 for the real servers");
+    else {
+      NTP.begin(ip);
+      lastPrint = 0;
+      Serial.printf("TEST: network time now asked of %s; s 0 or a restart goes back to the real servers\n", a.c_str());
     }
   } else if (line == "w") {
     leftPanelFirst = !leftPanelFirst;
@@ -1954,11 +2016,11 @@ void serialCommand(String line) {
     if (n <= 0) Serial.println("ERROR: needs a number of seconds above 0; k 0 ends a test");
     else if (!timeOk) Serial.println("ERROR: no network time yet, so a test midnight cannot be set");
     else {
-      time_t local = time(nullptr) + activeOffset();
+      time_t local = (time_t)(nowS() + activeOffset());
       struct tm tm;
       gmtime_r(&local, &tm);
       testYear = tm.tm_year + 1900 + 1;
-      testMidS = (uint32_t)time(nullptr) + n;
+      testMidS = nowS() + n;
       kickoffTestS = night ? testMidS + TEST_GAP_S : 0;
       lastPrint = 0;
       Serial.printf("TEST: %d comes %ld s from now, celebration 20 s (8 s flashing)%s\n", testYear, n,
@@ -1969,7 +2031,7 @@ void serialCommand(String line) {
     if (n > 0 && !timeOk) {
       Serial.println("ERROR: no network time yet, so a test kickoff cannot be set");
     } else {
-      kickoffTestS = n > 0 ? (uint32_t)time(nullptr) + n : 0;
+      kickoffTestS = n > 0 ? nowS() + n : 0;
       testMidS = 0;                             // a k test has no midnight part
       lastPrint = 0;
       if (n == 0 && testFlipped) {              // undo a test kickoff: the mode and the stopwatch as they were
@@ -1987,7 +2049,7 @@ void serialCommand(String line) {
       else Serial.println("countdown back on the real dates: the next New Year, local time; the reading 2027-01-01 01:00 Chicago time (07:00 UTC)");
     }
   } else {
-    Serial.printf("ERROR: rejected '%s'; commands are x, a, r N, m N, k N, y N, n N, i N T, t N Y, q N, w\n", line.c_str());
+    Serial.printf("ERROR: rejected '%s'; commands are x, a, r N, m N, k N, y N, n N, i N T, t N Y, s A.B.C.D, q N, w\n", line.c_str());
   }
 }
 
@@ -1997,6 +2059,14 @@ void setup() {
   pinMode(LED_BUILTIN, OUTPUT);
   delay(2000);                              // time to open the serial monitor
   Serial.println("reading clock firmware built " BUILD_STAMP);
+  {
+    time_t b0 = (time_t)buildS(), b1 = (time_t)(buildS() + ERA_S - 1);
+    struct tm t0, t1;
+    gmtime_r(&b0, &t0);
+    gmtime_r(&b1, &t1);
+    Serial.printf("times are read as %04d-%02d-%02d to %04d-%02d-%02d (UTC): a day before the build, and 2^32 s on\n",
+                  t0.tm_year + 1900, t0.tm_mon + 1, t0.tm_mday, t1.tm_year + 1900, t1.tm_mon + 1, t1.tm_mday);
+  }
   loadConfig();
   buildMap();
   SPI1.setSCK(26);
@@ -2028,8 +2098,8 @@ void loop() {
   } else {
     MDNS.update();
     if ((int32_t)(ms - nextOffsetMs) >= 0 && WiFi.status() == WL_CONNECTED) fetchOffset();
-    if (cfg.wxOn && cfg.mode == 0 && timeOk && wxHavePlace() && time(nullptr) >= wxNextS && WiFi.status() == WL_CONNECTED) fetchWeather();
-    if (!timeOk && time(nullptr) >= 1600000000) { timeOk = true; swRebase(); }
+    if (cfg.wxOn && cfg.mode == 0 && timeOk && wxHavePlace() && nowS() >= wxNextS && WiFi.status() == WL_CONNECTED) fetchWeather();
+    if (!timeOk && clockSet()) { timeOk = true; swRebase(); }
   }
   bgActive = apMode ? 0 : cfg.bg;
   fontActive = cfg.font;
@@ -2060,14 +2130,14 @@ void loop() {
   // Once a second. The countdown instead redraws when the clock's second changes, so its last seconds and
   // the switch to the timer land on the second, not up to a second late. Clock mode does the same, so the
   // seconds it shows never skip or repeat a value.
-  static time_t lastSec = 0;
+  static int64_t lastSec = 0;
   bool due = ms - lastPrint >= 1000 || lastPrint == 0;
-  if (!apMode && (cfg.mode == 2 || cfg.mode == 0) && timeOk) due = lastPrint == 0 || time(nullptr) != lastSec;
+  if (!apMode && (cfg.mode == 2 || cfg.mode == 0) && timeOk) due = lastPrint == 0 || nowS() != lastSec;
   if (due) {
     transJump = lastPrint == 0;                 // asked for by a button or setting: digits may roll several steps
     celebOn = false;                            // set again below while the celebration is on
     lastPrint = ms ? ms : 1;
-    lastSec = time(nullptr);
+    lastSec = nowS();
     digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
     if (bootQrUntilMs && !apMode) {
       if ((int32_t)(ms - bootQrUntilMs) < 0) { drawBootQr(); return; }
@@ -2101,7 +2171,7 @@ void loop() {
                       WiFi.status() == WL_CONNECTED ? "" : "  WIFI DOWN");
       }
     } else if (cfg.mode == 2) {
-      if (testMidS && !kickoffTestS && (uint32_t)time(nullptr) >= testMidS + TEST_CELEB_S) {
+      if (testMidS && !kickoffTestS && nowS() >= testMidS + TEST_CELEB_S) {
         testMidS = 0;
         Serial.println("TEST over: the real countdown is back");
       }
@@ -2120,7 +2190,7 @@ void loop() {
         cfg.swRunning = 1;
         cfg.swStopped = 0;
         cfg.swEpochBasis = 1;
-        cfg.swStartS = kickoffUtc();
+        cfg.swStartS = (uint32_t)kickoffUtc();
         if (!test) saveConfig();                // a test timer stays out of flash; k 0 undoes it
         Serial.printf("KICKOFF%s: countdown done, stopwatch started from 00:00 (%ld s ago)%s\n", test ? " (TEST)" : "", c.left,
                       test ? "; send k 0 to end the test" : "");
@@ -2141,13 +2211,15 @@ void loop() {
       Serial.println("--:--:-- (no time yet)");
       drawFace(-1, 0, cfg.reader, 100);
     } else {
-      time_t local = time(nullptr) + activeOffset();
+      time_t local = (time_t)(nowS() + activeOffset());
       int sod = (int)(((local % 86400) + 86400) % 86400);
       int h24 = sod / 3600;
       if (cfg.hour12) drawFace((h24 + 11) % 12 + 1, sod / 60 % 60, cfg.reader, sod % 60, h24 >= 12);
       else drawFace(h24, sod / 60 % 60, cfg.reader, sod % 60);
-      Serial.printf("%02d:%02d:%02d  reader %ld  offset %+ld s (%s)%s\n", sod / 3600, sod / 60 % 60, sod % 60,
-                    (long)cfg.reader, (long)activeOffset(),
+      struct tm tm;
+      gmtime_r(&local, &tm);
+      Serial.printf("%04d-%02d-%02d %02d:%02d:%02d  reader %ld  offset %+ld s (%s)%s\n", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                    sod / 3600, sod / 60 % 60, sod % 60, (long)cfg.reader, (long)activeOffset(),
                     offline ? "from a device, no network" : cfg.tzAuto ? (offsetOk ? "auto" : "auto, saved, not confirmed") : "manual",
                     WiFi.status() == WL_CONNECTED ? "" : "  WIFI DOWN");
     }
