@@ -16,13 +16,21 @@
 //   1. Saved WiFi name and password are read from flash (EEPROM emulation).
 //   2. If there are any, try to join for JOIN_MS.
 //   3. If there are none, or the join fails, start an open access point named
-//      AP_NAME. The panels show two QR codes (a trial, Justin 2026-12-05): the
-//      left one joins a phone to the access point, the right one opens
+//      AP_NAME. The left panel shows one QR code at a time (Justin 2026-12-09;
+//      the right panel is dark): first the code that joins a phone to the access
+//      point, then, once a phone has joined, the code that opens
 //      http://192.168.42.1 (most phones pop the page up by themselves after
 //      joining): type the WiFi name and password, save.
-//      The clock stores them and restarts. If saved credentials exist, the
-//      access point gives up after AP_RETRY_MS and restarts to try them again,
-//      so a hotspot that was switched on late is still found.
+//      The clock stores them and restarts.
+//      If no phone is on the access point for AP_ALONE_MS (Justin 2026-12-09:
+//      "If nobody connects within 2 minutes... assume run without wifi"), the
+//      clock runs without WiFi: the access point and its page stay up, the
+//      display shows dashes until a phone gives it the time, and the stopwatch
+//      works. Nothing about this is saved, so every power-up starts at 2 again.
+//      "WiFi only" on the page (saved) turns this off: the setup codes stay.
+//      If saved credentials exist and the clock still has no time and no
+//      running stopwatch after AP_RETRY_MS, it restarts to try them again, so a
+//      hotspot that was switched on late is still found.
 //   4. Once joined: time from NTP, the UTC offset from the WyoLum service
 //      (it looks up the zone from the public address of the network).
 //      The offset is fetched again every OFFSET_REFRESH_MS.
@@ -107,6 +115,7 @@
 #include <hardware/watchdog.h>              // scratch register for the serial "a" command
 #include "digit_fonts.h"                    // DIGIT_FONT, from 2026-12-05_build_digit_fonts.py
 #include "qr_setup.h"
+#include "splash_font.h"
 #include "qr_encode.h"                       // AP_NAME, QR_JOIN, QR_PAGE, from 2026-12-05_build_setup_qr.py
 #include "world_map.h"                      // WORLD_PATH, from 2026-12-04_build_world_map.py
 
@@ -495,6 +504,19 @@ void pixelColor(int x, int y, int &r, int &g, int &b) {
   else { r = colR; g = colG; b = colB; }
 }
 
+// Sends spiBuf, whose LED bytes the caller has filled, to the chain
+volatile extern bool splashRun;
+void sendFrame(uint32_t hz = SPI_HZ) {
+  if (splashRun && get_core_num() == 0) return;   // the title scroll on the second core has the LEDs
+  memset(spiBuf, 0x00, 4);
+  memset(spiBuf + 4 + 4 * NLED, 0xFF, END_BYTES);
+  static uint8_t out[sizeof(spiBuf)];       // transfer() may overwrite what it sends
+  memcpy(out, spiBuf, sizeof(out));
+  SPI1.beginTransaction(SPISettings(hz, MSBFIRST, SPI_MODE0));
+  SPI1.transfer(out, nullptr, sizeof(out));
+  SPI1.endTransaction();
+}
+
 void showDisplay() {
   bgTick();
   for (int y = 0; y < DH; y++)
@@ -508,13 +530,7 @@ void showDisplay() {
       q[2] = g;
       q[3] = r;
     }
-  memset(spiBuf, 0x00, 4);
-  memset(spiBuf + 4 + 4 * NLED, 0xFF, END_BYTES);
-  static uint8_t out[sizeof(spiBuf)];       // transfer() may overwrite what it sends
-  memcpy(out, spiBuf, sizeof(out));
-  SPI1.beginTransaction(SPISettings(SPI_HZ, MSBFIRST, SPI_MODE0));
-  SPI1.transfer(out, nullptr, sizeof(out));
-  SPI1.endTransaction();
+  sendFrame();
 }
 
 // The address to open during setup: first two numbers on the left panel, last
@@ -532,10 +548,12 @@ void drawAddress(IPAddress ip) {
 }
 
 // The WiFi setup screen (a trial, Justin 2026-12-05: "see if we can read that over the pixels"): a QR code
-// on each panel, in white. Lit pixels are the code's light modules, off pixels its dark ones; the code is
+// in white. Lit pixels are the code's light modules, off pixels its dark ones; the code is
 // 21 x 21 at (1, 1) of the panel's 24 x 24 and the rest of the panel is lit as its quiet zone.
-// Left: join the access point. Right: the setup page. Replaces the address in digits, drawAddress(),
-// which is kept in case the codes do not read through the frost and the cell walls.
+// One code at a time, always on the left panel (Justin 2026-12-09: "only show one QR code at a time...
+// always on the left panel"): the code to join the access point, then the setup page code once a phone
+// has joined. Replaces the address in digits, drawAddress(), which is kept in case the codes do not read
+// through the frost and the cell walls.
 void drawQr(const uint32_t *left, const uint32_t *right) {   // nullptr: that panel stays dark
   transReset();
   memset(fb, 0, sizeof(fb));
@@ -553,7 +571,7 @@ void drawQr(const uint32_t *left, const uint32_t *right) {   // nullptr: that pa
   }
   showDisplay();
 }
-void drawSetupQr() { drawQr(QR_JOIN, QR_PAGE); }
+void drawSetupQr(bool page) { drawQr(page ? QR_PAGE : QR_JOIN, nullptr); }   // page: a phone has joined
 
 // The page address at boot (Justin, 2026-12-06): once the WiFi has given an address, a QR code of
 // HTTP://<address> is the first thing the panels show, and it stays for at least BOOT_QR_MS so a phone can
@@ -653,7 +671,8 @@ void drawFace(int hh, int mm, int reader, int ss = -1, int ampm = -1) {
 const char *HOST_NAME = "readingclock";
 const char *OFFSET_URL = "https://www.wyolum.com/utc_offset/utc_offset.py?dev_type=reading_clock";
 const uint32_t JOIN_MS = 30000;             // how long to try the saved network
-const uint32_t AP_RETRY_MS = 180000;        // access point lifetime when credentials exist
+const uint32_t AP_RETRY_MS = 180000;        // access point lifetime when credentials exist and nothing is running yet
+const uint32_t AP_ALONE_MS = 120000;        // setup codes with no phone on the access point: then run without WiFi
 const uint32_t NTP_WAIT_MS = 30000;
 const uint32_t OFFSET_REFRESH_MS = 86400000UL;  // fetch the offset again once a day (Justin, 2026-12-05: "once a day and on boot"; was hourly)
 const uint32_t OFFSET_RETRY_MS = 30000;     // after a failed fetch
@@ -705,6 +724,9 @@ struct Config {
                                             // out of range (never written) reads as 0, Instant
   uint8_t kickDone;                         // 1 once the countdown has started the reading timer (2027). Added 2026-12-07
                                             // the same way; anything but 1 reads as 0
+  uint8_t wifiOnly;                         // 1: never run without WiFi by itself; the setup codes stay until someone
+                                            // acts (Justin 2026-12-09: "WiFi Only... remember the choice"). Added
+                                            // 2026-12-09 the same way; anything but 1 reads as 0
 };
 static_assert(sizeof(Config) <= 256, "Config must fit the 256 bytes given to EEPROM.begin()");
 const uint8_t DIM_MAGIC = 0xD1;
@@ -723,7 +745,7 @@ bool apMode = false, timeOk = false, offsetOk = false;
 bool offline = false;
 int32_t offlineOffS = 0;
 uint32_t lastPrint = 0;                     // millis of the last once-a-second update
-uint32_t apStart = 0, nextOffsetMs = 0;
+uint32_t apStart = 0, apAloneMs = 0, nextOffsetMs = 0;
 
 Config cfgBeforeTest;
 
@@ -805,6 +827,7 @@ void loadConfig() {
   if (cfg.hour12 != 1) cfg.hour12 = 0;
   if (cfg.trans >= N_TRANS) cfg.trans = 0;
   if (cfg.kickDone != 1) cfg.kickDone = 0;
+  if (cfg.wifiOnly != 1) cfg.wifiOnly = 0;
   transMode = cfg.trans;
   if (cfg.solMagic != SOL_MAGIC) {            // never picked: white
     cfg.solMagic = SOL_MAGIC;
@@ -909,7 +932,19 @@ void setTimeFrom(unsigned long long e, long m) {
   struct timeval tv = {(time_t)e, 0};
   settimeofday(&tv, nullptr);
   offlineOffS = m * 60;
+  if (!timeOk) { timeOk = true; swRebase(); }
   Serial.printf("no network: time set from the page's device, %llu s since 1970, offset %+ld s\n", e, m * 60);
+}
+
+// Leaves the setup screen without a network. Pressed on the setup page (the time comes with it), or by itself
+// after AP_ALONE_MS with no phone (no time then: dashes until a phone gives it).
+void startOffline() {
+  if (offline) return;
+  offline = true;
+  apMode = false;                             // the display and the page act as the clock; the access point stays up
+  clockRoutes();
+  lastPrint = 0;
+  Serial.println("running without a network until the next restart; the page is at http://192.168.42.1 on the clock's own access point");
 }
 
 void handleOffline() {
@@ -917,14 +952,7 @@ void handleOffline() {
   unsigned long long e;
   if (!deviceTime(m, e)) return;
   setTimeFrom(e, m);
-  if (!offline) {
-    offline = true;
-    apMode = false;                           // the display and the page act as the clock; the access point stays up
-    timeOk = true;
-    swRebase();
-    clockRoutes();
-    Serial.println("running without a network until the next restart; the page is at http://192.168.42.1 on the clock's own access point");
-  }
+  startOffline();
   lastPrint = 0;
   redirectHome();
 }
@@ -948,6 +976,7 @@ void handleSave() {
 void startAccessPoint() {
   apMode = true;
   apStart = millis();
+  apAloneMs = apStart;
   WiFi.mode(WIFI_AP);
   if (!WiFi.softAP(AP_NAME)) Serial.println("ERROR: could not start the access point");
   delay(500);
@@ -959,7 +988,7 @@ void startAccessPoint() {
   server.onNotFound(handleSetupPage);
   server.begin();
   Serial.printf("access point '%s' up, open http://%s\n", AP_NAME, WiFi.softAPIP().toString().c_str());
-  drawSetupQr();
+  drawSetupQr(false);
 }
 
 // ---------- time helpers ----------
@@ -1202,7 +1231,11 @@ void handlePx() {
 void handleReaderPage() {
   String s = PAGE_HEAD;
   s += "<style>.on{background:#2a6;color:#fff}h3{margin:1.2em 0 .2em}button:disabled{opacity:.35}</style>";
-  if (offline)
+  if (offline && !timeOk)
+    s += String("<form method=post action=/offline style='background:#fe9;padding:.5em;border-radius:.4em' onsubmit=\"") + DEV_FILL + "\">" +
+         DEV_FIELDS + "Running without WiFi, and the clock has no time yet. <button>Set the time from this device</button> "
+         "<a href=/wifi>WiFi setup</a></form>";
+  else if (offline)
     s += "<p style='background:#fe9;padding:.5em;border-radius:.4em'>Running without WiFi. The time came from a phone or computer: "
          "it drifts a little and is lost when the power goes off. \"Set from this device\" under Time zone sets it again. "
          "<a href=/wifi>WiFi setup</a></p>";
@@ -1299,6 +1332,9 @@ void handleReaderPage() {
   s += "</div>";
   s += String("<h3>Clock hours</h3><div class=row>") + button("/hours", "h", "24", "24 hour", cfg.hour12 == 0) +
        button("/hours", "h", "12", "12 hour, AM/PM", cfg.hour12 == 1) + "</div>";
+  s += String("<h3>With no WiFi at power-up</h3><div class=row>") +
+       button("/net", "n", "any", "Run without WiFi after 2 minutes", cfg.wifiOnly == 0) +
+       button("/net", "n", "wifi", "WiFi only", cfg.wifiOnly == 1) + "</div>";
   // a list that sends itself when changed (Justin asked for a dropdown in place of buttons, 2026-12-05)
   s += "<h3>Digit font</h3><form method=post action=/font>"
        "<select name=f onchange='this.form.submit()' style='font-size:1.4em;width:100%;padding:.4em'>";
@@ -1522,6 +1558,19 @@ void handleHours() {
   saveConfig();
   lastPrint = 0;
   Serial.printf("clock hours: %s\n", cfg.hour12 ? "12 hour, AM/PM" : "24 hour");
+  redirectHome();
+}
+
+// What the clock does at power-up when it finds no WiFi and nobody joins its access point: saved in flash
+void handleNet() {
+  String v = server.arg("n");
+  if (v != "wifi" && v != "any") {
+    server.send(400, "text/plain", "ERROR: n must be wifi or any; nothing changed");
+    return;
+  }
+  cfg.wifiOnly = v == "wifi";
+  saveConfig();
+  Serial.printf("with no WiFi at power-up: %s\n", cfg.wifiOnly ? "WiFi only, the setup codes stay" : "runs without WiFi after the wait");
   redirectHome();
 }
 
@@ -1881,9 +1930,15 @@ bool joinWifi() {
   Serial.printf("joining '%s'", cfg.ssid);
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOST_NAME);
-  WiFi.begin(cfg.ssid, cfg.pass);
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < JOIN_MS) { delay(500); Serial.print("."); }
+  // Not begin(): that call does not return until the join is over, several seconds in which the splash would
+  // stand still.
+  WiFi.beginNoBlock(cfg.ssid, cfg.pass);
+  uint32_t t0 = millis(), dotMs = t0;
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < JOIN_MS) {
+    delay(20);
+    bootBlink();
+    if (millis() - dotMs >= 500) { dotMs += 500; Serial.print("."); }
+  }
   Serial.println();
   if (WiFi.status() != WL_CONNECTED) {
     Serial.printf("ERROR: could not join '%s' in %lu s\n", cfg.ssid, (unsigned long)(JOIN_MS / 1000));
@@ -1910,13 +1965,14 @@ void clockRoutes() {
   server.on("/tz", HTTP_POST, handleZone);
   server.on("/wx", HTTP_POST, handleWx);
   server.on("/hours", HTTP_POST, handleHours);
+  server.on("/net", HTTP_POST, handleNet);
   server.on("/trans", HTTP_POST, handleTrans);
 }
 
 void startClock() {
   NTP.begin("pool.ntp.org", "time.nist.gov");
   uint32_t t0 = millis();
-  while (!clockSet() && millis() - t0 < NTP_WAIT_MS) delay(200);
+  while (!clockSet() && millis() - t0 < NTP_WAIT_MS) { delay(200); bootBlink(); }
   timeOk = clockSet();
   if (timeOk) swRebase();
   if (!timeOk) Serial.println("ERROR: no NTP time yet; it keeps trying in the background");
@@ -2053,11 +2109,97 @@ void serialCommand(String line) {
   }
 }
 
+// The first thing on the LEDs, within a fraction of a second of power, so there is something to see without
+// waiting for the WiFi (Justin 2026-12-09: "can't wait for wifi to get power feedback"; 2026-12-10: "we need a
+// full 24 point font scrolling... in Times New Roman", then "make it Blue and it is \"Division Street: America,
+// by Studs Terkel\" With the title in italics... one time... slower scroll").
+// The words are a picture 24 rows tall (splash_font.h, made by 2026-12-10_build_splash.py) that moves left at
+// SPLASH_PX_S, once. It starts with its left edge at the left edge of the display, so the D is there at once,
+// and is over when its right end has left the display (about 22 s). Each call draws the frame for the time it
+// is called at; the waits in setup() call it as fast as frames can be sent (about 27 a second). The WiFi is
+// joined meanwhile; the clock goes on when the pass is over, or when the join is, whichever is later.
+// The panels stand apart: the space between the last column of the left one and the first of the right one is
+// about 4 pixels wide (Justin 2026-12-10: "mind the gap!! its about 4 pixels"). The picture passes behind it,
+// so 4 of its columns are hidden there and a letter crossing from one panel to the other keeps its shape.
+// The same scroll runs again when the countdown reaches the reading (Justin 2026-12-10: "Add that scroll to
+// happen when the countdown timer gets to 00:00"): splashRun, see runSplash().
+// Justin 2026-12-10, after seeing it at 30 pixels a second, the clock's brightness and (30, 90, 255): "slower,
+// brighter, bluer". It is drawn at the LEDs' full level whatever the brightness setting is.
+const int SPLASH_PX_S = 40, SPLASH_GAP_PX = 4, SPLASH_SCALE = 255;
+const uint8_t SPLASH_RGB[3] = {0, 0, 255};
+// The scroll's frames go out four times as fast as the clock's. The LEDs take a new frame one after another
+// as it arrives, left panel first, so at 1 MHz (37 ms a frame) the display was part old picture, part new for
+// 37 of every 50 ms, and the letters seemed to smear and jump ("still interpolating", "jumping back and
+// forth... nauseating"). At 4 MHz that is 9 ms. First tried 2026-12-10; the clock's own frames stay at 1 MHz.
+const uint32_t SPLASH_SPI_HZ = 4000000;
+
+// The scroll runs on the Pico's second core, by itself (2026-12-10). On the first core, between the WiFi
+// join, the settings read and the serial port, it was measured at power-up skipping 17 of its 442 steps and
+// drawing 31 more than 5 ms late, up to 48 ms: the letters jumped (Justin: "jumping back and forth...
+// nauseating"). Here nothing else runs: each step waits for its exact moment, then sends its frame.
+// One whole pixel per step, no mixing of neighboring columns (Justin: "not interpolating one full pixel per
+// step!"). splashRun starts it (true at power-up) and reads false again when it is over; while it is true the
+// first core sends nothing to the LEDs, see sendFrame().
+volatile bool splashRun = true;
+
+void runSplash() {
+  uint32_t us0 = micros(), lateSum = 0, lateMax = 0, lateOver2 = 0, frameMax = 0;
+  // The title comes in from the far right (Justin 2026-12-10: "start on the far right"): the first frame is
+  // dark, the next has the title's first column in the display's last one. The last frame is dark too.
+  const int lead = DW + SPLASH_GAP_PX, steps = lead + SPLASH_W;
+  for (int k = 0; k <= steps; k++) {
+    int off = k - lead;
+    uint32_t due = us0 + (uint32_t)((uint64_t)k * 1000000 / SPLASH_PX_S);
+    while ((int32_t)(micros() - due) < 0) {}
+    uint32_t late = micros() - due;
+    lateSum += late;
+    if (late > lateMax) lateMax = late;
+    if (late > 2000) lateOver2++;
+    for (int y = 0; y < DH; y++)
+      for (int x = 0; x < DW; x++) {
+        int c = x + off + (x >= PW ? SPLASH_GAP_PX : 0);
+        int v = c >= 0 && c < SPLASH_W ? SPLASH_PX[y][c] : 0;
+        int a = v * SPLASH_SCALE / 255;
+        uint8_t *q = spiBuf + 4 + 4 * ledOf[y][x];
+        q[0] = 0xE1;
+        q[1] = SPLASH_RGB[2] * a / 255;
+        q[2] = SPLASH_RGB[1] * a / 255;
+        q[3] = SPLASH_RGB[0] * a / 255;
+        fb[y][x] = v >= 128;                // for the page's picture of the display
+        fbFixed[y][x] = 3;
+      }
+    sendFrame(SPLASH_SPI_HZ);
+    uint32_t took = micros() - due - late;
+    if (took > frameMax) frameMax = took;
+  }
+  Serial.printf("title scroll: %d steps, %lu ms apart; drawn late by %.2f ms on average, %.2f ms at worst, %lu steps over 2 ms late; "
+                "slowest frame %.1f ms\n", steps, (unsigned long)(1000 / SPLASH_PX_S), lateSum / 1000.0f / (steps + 1),
+                lateMax / 1000.0f, (unsigned long)lateOver2, frameMax / 1000.0f);
+}
+
+// The second core: the LED chain is set up here so the title starts at once, whatever the first core is doing
+void setup1() {
+  buildMap();
+  SPI1.setSCK(26);
+  SPI1.setTX(27);
+  SPI1.begin();
+}
+void loop1() {
+  if (!splashRun) { delay(1); return; }
+  runSplash();
+  splashRun = false;
+}
+
+// The Pico's own LED during power-up, changing every second like it does once the clock runs (Justin
+// 2026-12-09: "start the one hz flash first thing"). Called from the waits in setup(), which block loop().
+void bootBlink() { digitalWrite(LED_BUILTIN, (millis() / 1000) % 2 == 0); }
+
 void setup() {
+  pinMode(LED_BUILTIN, OUTPUT);
+  digitalWrite(LED_BUILTIN, HIGH);
   Serial.begin(115200);
   Serial.setTimeout(50);
-  pinMode(LED_BUILTIN, OUTPUT);
-  delay(2000);                              // time to open the serial monitor
+  while (millis() < 2000) { bootBlink(); delay(20); }   // 2 s: time to open the serial monitor
   Serial.println("reading clock firmware built " BUILD_STAMP);
   {
     time_t b0 = (time_t)buildS(), b1 = (time_t)(buildS() + ERA_S - 1);
@@ -2068,16 +2210,12 @@ void setup() {
                   t0.tm_year + 1900, t0.tm_mon + 1, t0.tm_mday, t1.tm_year + 1900, t1.tm_mon + 1, t1.tm_mday);
   }
   loadConfig();
-  buildMap();
-  SPI1.setSCK(26);
-  SPI1.setTX(27);
-  SPI1.begin();
-  memset(fb, 0, sizeof(fb));                // dark while joining: the page code is the first thing shown
-  showDisplay();
   bool apOnce = watchdog_hw->scratch[0] == AP_ONCE_MARK;
   watchdog_hw->scratch[0] = 0;
   if (apOnce) Serial.println("serial a: skipping the saved WiFi this once");
-  if (!apOnce && cfg.ssid[0] && joinWifi()) { startBootQr(); startClock(); }
+  bool joined = !apOnce && cfg.ssid[0] && joinWifi();
+  while (splashRun) { bootBlink(); delay(5); }   // the title always goes by once, whole
+  if (joined) { startBootQr(); startClock(); }
   else startAccessPoint();
 }
 
@@ -2090,7 +2228,15 @@ void loop() {
   for (int k = 0; k < 4; k++) server.handleClient();
   if (apMode || offline) {
     dns.processNextRequest();
-    if (!offline && cfg.ssid[0] && ms - apStart > AP_RETRY_MS && WiFi.softAPgetStationNum() == 0) {
+    int phones = WiFi.softAPgetStationNum();
+    if (phones > 0) apAloneMs = ms;
+    if (apMode && !cfg.wifiOnly && ms - apAloneMs > AP_ALONE_MS) {
+      Serial.printf("no phone on the access point for %lu s: running without WiFi, with no time until a phone gives it\n",
+                    (unsigned long)(AP_ALONE_MS / 1000));
+      startOffline();
+    }
+    // nothing to lose (no time given, no stopwatch running) and a saved network to try
+    if (cfg.ssid[0] && !timeOk && !cfg.swRunning && ms - apStart > AP_RETRY_MS && phones == 0) {
       Serial.println("access point timed out, restarting to try the saved WiFi again");
       delay(200);
       rp2040.reboot();
@@ -2112,6 +2258,14 @@ void loop() {
     lastPrint = 0;
   }
   transDown = cfg.mode == 2;                  // countdown digits roll down, see "Digit transitions"
+  static bool splashWas = false;
+  if (splashRun) { splashWas = true; return; }   // the title is going by: nothing else is drawn until it has
+  if (splashWas) {
+    splashWas = false;
+    transReset();
+    lastPrint = 0;
+    Serial.println("title scroll over");
+  }
   static uint32_t lastFrame = 0;
   static bool scrolling = false;
   if (scrolling || transRunning()) {          // a digit is scrolling: frames as fast as they can be sent
@@ -2147,14 +2301,15 @@ void loop() {
     }
     if (qrTestUntilMs && !apMode) {
       if ((int32_t)(ms - qrTestUntilMs) < 0) {
-        drawSetupQr();
-        Serial.println("QR test: showing the WiFi setup codes (the access point is NOT up, so joining will fail)");
+        bool page = ((qrTestUntilMs - ms) / 5000) % 2 == 0;   // no phone can join in the test: swap every 5 s, page code last
+        drawSetupQr(page);
+        Serial.printf("QR test: showing the %s code (the access point is NOT up, so joining will fail)\n", page ? "setup page" : "join");
         return;
       }
       qrTestUntilMs = 0;
       Serial.println("QR test over");
     }
-    if (apMode) drawSetupQr();                  // resent every second, so a panel plugged in late still shows it
+    if (apMode) drawSetupQr(WiFi.softAPgetStationNum() > 0);   // resent every second, so a panel plugged in late still shows it
     if (apMode) {
       Serial.printf("setup: access point '%s', %d phone(s) joined\n", AP_NAME, WiFi.softAPgetStationNum());
     } else if (cfg.mode == 1) {
@@ -2197,6 +2352,8 @@ void loop() {
         kickoffTestS = 0;
         testMidS = 0;
         drawFace(0, 0, cfg.reader);
+        splashRun = true;                       // the title goes by first; the timer is already counting behind it
+        Serial.println("title scroll started");
         if (c.left > 0) lastPrint = 0;          // picked after the moment: show the timer's real value at once
       } else {
         if (c.ph == 1) { celebOn = true; celebYear = c.year; celebFlash = c.flash; drawCeleb(ms); }

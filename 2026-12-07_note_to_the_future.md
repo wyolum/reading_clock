@@ -31,9 +31,10 @@ Work from the outside in.
 1. **Nothing lights.** Check for 5 volts at the panels. The LEDs and the controller both run on 5 V. The power supply is the part most likely to have died first.
 2. **Power is good, panels dark.** Look at the small controller board on the back of the left panel (left as seen from the front). It is a Raspberry Pi Pico 2 W. Its own small light changes state once a second while the program runs.
 3. **Controller alive, panels dark or scrambled.** Connect to its USB port as a serial device at 115200 baud. It prints a line every second saying what it is showing, and prints `ERROR:` lines when something is wrong. The first line after power-up is `reading clock firmware built` and a date.
-4. **Two square codes on the panels instead of the time.** These are QR codes. The clock could not join a WiFi network and has started its own, named `RdgClock`, with a setup page at `http://192.168.42.1`. The left code joins that network, the right code opens the page. If there is no WiFi network to give it, that page has a second button, "Run without WiFi": see section 6.
+4. **A square code on the left panel instead of the time.** This is a QR code. The clock could not join a WiFi network and has started its own, named `RdgClock`, with a setup page at `http://192.168.42.1`. The first code joins a phone to that network; once a phone has joined, the code changes to one that opens the page. If there is no WiFi network to give it, that page has a second button, "Run without WiFi": see section 6.
 5. **Dashes instead of digits.** It joined a network but has no time yet. See section 6.
 6. **Right time, wrong hour.** The time zone offset is stale. The clock's page has a "Set from this device" button that takes the offset from the phone or computer showing the page.
+7. **Tiles slow to light, flickering when touched, or going dark.** Tighten the screws that hold the 8 x 8 tiles to their carrier board. Those screws are the wiring: they carry clock, data and power into each tile, so a loose one is a loose wire. On 2026-12-09 three loose screws on tiles T0 and T1 of the right panel (the first two in its chain, bottom row) made that panel slow to light, made the picture glitch at any touch, and made its top row go dark at every power-up. The fault showed three tiles further along the chain than the loose screws, so check every screw on the panel, not only those under the dark tiles.
 
 ## 4. Putting the program back
 
@@ -73,12 +74,12 @@ sent at 1 MHz, most significant bit first, clock idle low, data sampled on the r
 
 | It needs | For | When that is gone |
 |---|---|---|
-| A 2.4 GHz WiFi network | everything below | It shows the two QR codes until someone presses "Run without WiFi" |
+| A 2.4 GHz WiFi network | everything below | It shows the setup QR code for 2 minutes, then runs without WiFi by itself: dashes for the time until a phone gives it. With "WiFi only" chosen on the page it keeps showing the code |
 | Network time servers (`pool.ntp.org`, `time.nist.gov`) | the time | Dashes. It has no clock chip or battery of its own |
 | A WyoLum web service | the time zone offset, and the place for the weather | It keeps the last offset it saved. Daylight saving changes are missed until someone presses "Set from this device" or picks an offset by hand |
 | Open-Meteo (`api.open-meteo.com`) | weather | The weather block disappears; nothing else changes |
 
-**Running with no network at all.** Join the clock's own network, `RdgClock`, with a phone or computer (it has no password), open `http://192.168.42.1`, and press "Run without WiFi". The clock takes the time and the time zone offset from that device and runs by itself. Its control page stays at the same address.
+**Running with no network at all.** Join the clock's own network, `RdgClock`, with a phone or computer (it has no password), open `http://192.168.42.1`, and press "Run without WiFi". The clock takes the time and the time zone offset from that device and runs by itself. Its control page stays at the same address. Since 2026-12-09 the clock also does this by itself when no phone has been on its network for 2 minutes: it then has no time, shows dashes, and the page offers "Set the time from this device". Every power-up starts over with the setup code. "WiFi only" on the control page turns this off and is remembered.
 
 The honest limits: it has no clock chip or battery, so the time drifts a little and is lost whenever the power goes off. After a power cut it shows the two codes again and waits for someone to press the button. If you are rebuilding it for a world without these services, a clock chip with a battery is the one part worth adding.
 

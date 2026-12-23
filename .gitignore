@@ -5,3 +5,6 @@ build_*/
 __pycache__/
 # photos straight off the phone carry its location; publish a stripped copy instead
 images/PXL_*.jpg
+
+# paper copy PDFs: kept out until everything is final
+*_reading_clock_printout*.pdf
