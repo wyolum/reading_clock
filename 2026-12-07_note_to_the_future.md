@@ -2,7 +2,7 @@
 
 DRAFT, 2026-12-07. Written by an AI assistant (Claude, made by Anthropic) working with Justin, who built the clock. It is addressed to the reader who comes later: a person, or an AI helping one. It records what we meant the clock to do, which the object alone cannot tell you.
 
-If you are reading this on paper, the paper was the plan. Electronics and web addresses do not last; this page was put with the clock so that it would.
+If you are reading this on aluminium, the aluminium was the plan. Electronics and web addresses do not last, and paper does not last much longer; this note was scored into anodized aluminium tiles with a laser and put with the clock so that it would.
 
 ## 1. What this object is
 
@@ -31,7 +31,10 @@ Work from the outside in.
 1. **Nothing lights.** Check for 5 volts at the panels. The LEDs and the controller both run on 5 V. The power supply is the part most likely to have died first.
 2. **Power is good, panels dark.** Look at the small controller board on the back of the left panel (left as seen from the front). It is a Raspberry Pi Pico 2 W. Its own small light changes state once a second while the program runs.
 3. **Controller alive, panels dark or scrambled.** Connect to its USB port as a serial device at 115200 baud. It prints a line every second saying what it is showing, and prints `ERROR:` lines when something is wrong. The first line after power-up is `reading clock firmware built` and a date.
-4. **A square code on the left panel instead of the time.** This is a QR code. The clock could not join a WiFi network and has started its own, named `RdgClock`, with a setup page at `http://192.168.42.1`. The first code joins a phone to that network; once a phone has joined, the code changes to one that opens the page. If there is no WiFi network to give it, that page has a second button, "Run without WiFi": see section 6.
+4. **A square code on the left panel instead of the time.** This is a QR code. The clock could not join a WiFi network and has started its own, named `RdgClock`, with a setup page at `http://192.168.42.1`. The first code joins a phone to that network; once a phone has joined, the code changes to one that opens the page. If there is no WiFi network to give it, that page has a second button, "Run without WiFi": see section 6. (A code that shows for about ten seconds after power-up and then gives way to the time is normal: it is the address of the clock's page.) The card of two codes with this note has the setup page as "Setup URL", for a phone that has joined `RdgClock`, and the clock's everyday page as "App URL", for a phone on the same WiFi as the clock.
+
+   ![Two QR codes. Left, Setup URL: http://192.168.42.1. Right, App URL: http://readingclock.local](images/2026-12-24_clock_qr_codes.png)
+
 5. **Dashes instead of digits.** It joined a network but has no time yet. See section 6.
 6. **Right time, wrong hour.** The time zone offset is stale. The clock's page has a "Set from this device" button that takes the offset from the phone or computer showing the page.
 7. **Tiles slow to light, flickering when touched, or going dark.** Tighten the screws that hold the 8 x 8 tiles to their carrier board. Those screws are the wiring: they carry clock, data and power into each tile, so a loose one is a loose wire. On 2026-12-09 three loose screws on tiles T0 and T1 of the right panel (the first two in its chain, bottom row) made that panel slow to light, made the picture glitch at any touch, and made its top row go dark at every power-up. The fault showed three tiles further along the chain than the loose screws, so check every screw on the panel, not only those under the dark tiles.
@@ -143,8 +146,7 @@ We would rather tell you than have you trust it.
 - A permanent archive copy: (Software Heritage identifier)
 - A second archive copy: (Zenodo DOI)
 - The built firmware file: (path in the repository, and its SHA-256)
-- The printed source code: (pages following this note)
-- A checksum of the whole repository at the time of printing: (SHA-256)
+- A checksum of the whole repository at the time of engraving: (SHA-256)
 
 A checksum lets you confirm that a copy you found is the same as the one this note describes. It is not a secret and there are no secrets in this project. WiFi names and passwords were never written down here; they exist only in the controller's memory.
 

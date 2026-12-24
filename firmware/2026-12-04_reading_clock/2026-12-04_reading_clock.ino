@@ -14,7 +14,8 @@
 //
 // Power-up:
 //   1. Saved WiFi name and password are read from flash (EEPROM emulation).
-//   2. If there are any, try to join for JOIN_MS.
+//   2. If there are any, try to join for JOIN_MS. The title scrolls by meanwhile;
+//      if it is over first, "joining wifi ..." shows until the clock has joined.
 //   3. If there are none, or the join fails, start an open access point named
 //      AP_NAME. The left panel shows one QR code at a time (Justin 2026-12-09;
 //      the right panel is dark): first the code that joins a phone to the access
@@ -97,6 +98,7 @@
 //   t N Y  for testing: the countdown reads the time as N s before Jan 1 of year Y; t 0 ends it
 //   s A.B.C.D  for testing: take the network time from the time server at that address (one that
 //          gives a made-up date) so the whole clock lives on that date; s 0 goes back to the real servers
+//   j N  show the "joining wifi ..." start-up text for N seconds
 //   q N  show the WiFi setup codes for N seconds without leaving WiFi
 //   w    swap which half of the display is first in the chain. With only one
 //        panel connected it shows the hours half; after w, the minutes and
@@ -265,7 +267,7 @@ uint8_t dz[DZ_ROWS][DW][3];
 bool celebOn = false;
 int celebYear = 2027;                       // the year the celebration shows. Set by loop()
 bool celebFlash = false;                    // the digits flash (its first minute); steady after. Set by loop()
-const uint8_t FIXED_COLOR[][3] = {{0, 0, 0}, {255, 180, 0}, {150, 190, 255}, {40, 110, 255}, {255, 255, 255}, {45, 57, 77}};   // -, sun or bolt, cloud, rain, snow or moon, night cloud (the cloud at 30 %)
+const uint8_t FIXED_COLOR[][3] = {{0, 0, 0}, {255, 180, 0}, {150, 190, 255}, {40, 110, 255}, {255, 255, 255}, {45, 57, 77}, {0, 0, 255}};   // -, sun or bolt, cloud, rain, snow or moon, night cloud (the cloud at 30 %), "Joining WiFi"
 
 void dot(int x, int y) {
   if (x >= 0 && x < DW && y >= 0 && y < DH) fb[y][x] = 1;
@@ -505,9 +507,9 @@ void pixelColor(int x, int y, int &r, int &g, int &b) {
 }
 
 // Sends spiBuf, whose LED bytes the caller has filled, to the chain
-volatile extern bool splashRun;
+volatile extern bool splashRun, joinRun;
 void sendFrame(uint32_t hz = SPI_HZ) {
-  if (splashRun && get_core_num() == 0) return;   // the title scroll on the second core has the LEDs
+  if ((splashRun || joinRun) && get_core_num() == 0) return;   // the title scroll or "Joining WiFi" on the second core has the LEDs
   memset(spiBuf, 0x00, 4);
   memset(spiBuf + 4 + 4 * NLED, 0xFF, END_BYTES);
   static uint8_t out[sizeof(spiBuf)];       // transfer() may overwrite what it sends
@@ -578,6 +580,11 @@ void drawSetupQr(bool page) { drawQr(page ? QR_PAGE : QR_JOIN, nullptr); }   // 
 // scan it. It is on the left panel (Justin, 2026-12-06); the right panel is dark.
 // The code is made here (qr_encode.h) because the address is not known until then. If it cannot be made,
 // the address is shown in digits instead for the same time.
+// Justin, 2026-12-24: "long delay... then flash the QR code, then on to running". The 10 s used to start before
+// the time, the zone offset and the weather were fetched. Those calls block, for longer than 10 s on a slow day,
+// so the code's time was used up before loop() ran. Now the code goes up once there is an address, is sent again
+// before each of those calls, and its 10 s start when they are all done (holdBootQr()), with the page already
+// being served. loop() fetches nothing while the code is up.
 const uint32_t BOOT_QR_MS = 10000;
 uint32_t bootQrUntilMs = 0;                 // 0: not showing
 uint32_t qrBoot[QR_N];
@@ -592,12 +599,47 @@ void startBootQr() {
   char url[40];
   snprintf(url, sizeof(url), "HTTP://%s", WiFi.localIP().toString().c_str());
   qrBootOk = qrEncode(url, qrBoot);
-  if (qrBootOk) Serial.printf("boot: showing the page code for %s for %lu s\n", url, (unsigned long)(BOOT_QR_MS / 1000));
+  if (qrBootOk) Serial.printf("boot: showing the page code for %s\n", url);
   else Serial.printf("ERROR: could not make a QR code for '%s'; showing the address in digits instead\n", url);
+  drawBootQr();
+}
+
+void holdBootQr() {                         // everything slow is done: from here the code stays for BOOT_QR_MS
   bootQrUntilMs = millis() + BOOT_QR_MS;
   if (bootQrUntilMs == 0) bootQrUntilMs = 1;
   drawBootQr();
+  Serial.printf("boot: page code up for %lu s more, %.1f s after power-up\n", (unsigned long)(BOOT_QR_MS / 1000), millis() / 1000.0f);
 }
+
+// "Joining / WiFi / ..." on the left panel, in the title's pure blue and as bright as the title (Justin 2026-12-24: "never let the clock go blank on start up..
+// if the scroll is complete, fixed text"). It shows from the end of the title scroll until the clock has joined.
+const char *JOINING[PW] = {
+  "..#.....#.....#.........",
+  "..#.....................",
+  "..#..#..#.##..#.##...##.",
+  "..#.#.#.#.#.#.#.#.#.#.#.",
+  "#.#.#.#.#.#.#.#.#.#.#.#.",
+  ".#...#..#.#.#.#.#.#..##.",
+  "......................#.",
+  "....................##..",
+  ".....#...#.#.###.#......",
+  ".....#...#...#..........",
+  ".....#.#.#.#.##..#......",
+  ".....#.#.#.#.#...#......",
+  ".....##.##.#.#...#......",
+  ".....#...#.#.#...#......",
+  "........................",
+  "........................",
+  "........................",
+  "........................",
+  "........................",
+  "........................",
+  "........................",
+  "........................",
+  "........................",
+  "........................",
+};
+uint32_t joinTestUntilMs = 0;               // serial "j N": show it for N seconds without leaving WiFi
 
 uint32_t qrTestUntilMs = 0;                 // serial "q N": show the setup codes for N seconds without leaving WiFi
 
@@ -977,6 +1019,7 @@ void startAccessPoint() {
   apMode = true;
   apStart = millis();
   apAloneMs = apStart;
+  drawSetupQr(false);                       // before the access point is up, so the panels are not dark meanwhile
   WiFi.mode(WIFI_AP);
   if (!WiFi.softAP(AP_NAME)) Serial.println("ERROR: could not start the access point");
   delay(500);
@@ -1934,11 +1977,13 @@ bool joinWifi() {
   // stand still.
   WiFi.beginNoBlock(cfg.ssid, cfg.pass);
   uint32_t t0 = millis(), dotMs = t0;
+  joinRun = true;                           // the second core shows it once the title is over, until stopJoining()
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < JOIN_MS) {
     delay(20);
     bootBlink();
     if (millis() - dotMs >= 500) { dotMs += 500; Serial.print("."); }
   }
+  stopJoining();
   Serial.println();
   if (WiFi.status() != WL_CONNECTED) {
     Serial.printf("ERROR: could not join '%s' in %lu s\n", cfg.ssid, (unsigned long)(JOIN_MS / 1000));
@@ -1969,14 +2014,24 @@ void clockRoutes() {
   server.on("/trans", HTTP_POST, handleTrans);
 }
 
+bool weatherDue() { return cfg.wxOn && cfg.mode == 0 && timeOk && wxHavePlace() && nowS() >= wxNextS && WiFi.status() == WL_CONNECTED; }
+
 void startClock() {
   NTP.begin("pool.ntp.org", "time.nist.gov");
   uint32_t t0 = millis();
-  while (!clockSet() && millis() - t0 < NTP_WAIT_MS) { delay(200); bootBlink(); }
+  uint32_t qrMs = t0;
+  while (!clockSet() && millis() - t0 < NTP_WAIT_MS) {
+    delay(200);
+    bootBlink();
+    if (millis() - qrMs >= 1000) { qrMs = millis(); drawBootQr(); }
+  }
   timeOk = clockSet();
   if (timeOk) swRebase();
   if (!timeOk) Serial.println("ERROR: no NTP time yet; it keeps trying in the background");
+  drawBootQr();
   fetchOffset();
+  drawBootQr();
+  if (weatherDue()) fetchWeather();
   if (!MDNS.begin(HOST_NAME)) Serial.println("ERROR: could not start mDNS; use the numeric address");
   clockRoutes();
   server.begin();
@@ -2002,6 +2057,18 @@ void serialCommand(String line) {
     Serial.println("WiFi forgotten, restarting");
     delay(500);
     rp2040.reboot();
+  } else if (line.startsWith("j ") && line.length() > 2 && isDigit(line[2])) {
+    long n = line.substring(2).toInt();
+    if (n > 600) {
+      Serial.println("ERROR: j takes 0 to 600 seconds");
+    } else {
+      joinTestUntilMs = n ? millis() + n * 1000UL : 0;
+      if (joinTestUntilMs == 0 && n) joinTestUntilMs = 1;
+      if (n) joinRun = true;
+      else stopJoining();
+      lastPrint = 0;
+      Serial.printf("joining text test %s\n", n ? "started" : "ended");
+    }
   } else if (line.startsWith("q ") && line.length() > 2 && isDigit(line[2])) {
     long n = line.substring(2).toInt();
     if (n > 600) {
@@ -2177,6 +2244,63 @@ void runSplash() {
                 lateMax / 1000.0f, (unsigned long)lateOver2, frameMax / 1000.0f);
 }
 
+// "Joining WiFi" (JOINING) with three dots under it, one of them big; the big one goes from right to left and
+// starts over (Justin 2026-12-24: "dot, dot, DOT -> dot, DOT, dot -> DOT, dot, dot -> beginning"). It stays for
+// the first half of a step and fades over to the next dot in the second half; jumping there in one go looked
+// jerky. On the second core like the title, so nothing the WiFi does can hold a frame up.
+const uint32_t JOIN_STEP_MS = 800;
+const uint32_t JOIN_FRAME_US = 16667;       // 60 frames a second; one takes 9 ms to send
+volatile bool joinRun = false, joinBusy = false;
+
+void drawJoining(uint32_t ms) {
+  uint32_t t = ms % (3 * JOIN_STEP_MS);
+  int from = 2 - t / JOIN_STEP_MS, to = (from + 2) % 3;
+  float f = (float)(t % JOIN_STEP_MS) / JOIN_STEP_MS * 2 - 1;
+  f = f < 0 ? 0 : f * f * (3 - 2 * f);
+  for (int y = 0; y < DH; y++)
+    for (int x = 0; x < DW; x++) {
+      int v = x < PW && JOINING[y][x] == '#' ? 255 : 0;
+      for (int k = 0; k < 3; k++) {
+        int dx = abs(2 * x + 1 - 2 * (7 + 5 * k)), dy = abs(2 * y + 1 - 2 * 19);   // half pixels from the dot's center
+        if (dx > 3 || dy > 3) continue;
+        float w = k == from ? 1 - f : k == to ? f : 0;
+        v = dx <= 1 && dy <= 1 ? 255 : (int)(255 * w * w + 0.5f);   // the middle 2 x 2 is always lit, the ring around it fades
+      }
+      uint8_t *q = spiBuf + 4 + 4 * ledOf[y][x];
+      q[0] = 0xE1;
+      q[1] = SPLASH_RGB[2] * v / 255;
+      q[2] = SPLASH_RGB[1] * v / 255;
+      q[3] = SPLASH_RGB[0] * v / 255;
+      fb[y][x] = v >= 64;                   // for the page's picture of the display
+      fbFixed[y][x] = 6;
+    }
+  sendFrame(SPLASH_SPI_HZ);
+}
+
+// Second core: one frame after another while joinRun is on
+void runJoining() {
+  uint32_t t0 = millis(), due = micros(), last = due, gapMax = 0, frames = 0;
+  while (joinRun) {
+    while ((int32_t)(micros() - due) < 0) {}
+    uint32_t now = micros();
+    if (frames && now - last > gapMax) gapMax = now - last;
+    last = now;
+    drawJoining(millis() - t0);
+    frames++;
+    due += JOIN_FRAME_US;
+    if ((int32_t)(micros() - due) > (int32_t)JOIN_FRAME_US) due = micros();   // held up: do not rush to catch up
+  }
+  Serial.printf("\n\"Joining WiFi\" shown for %.1f s: %lu frames, longest time between two %.1f ms (%.1f ms wanted)\n",
+                (millis() - t0) / 1000.0f, (unsigned long)frames, gapMax / 1000.0f, JOIN_FRAME_US / 1000.0f);
+}
+
+// First core: ends it and waits until the second core has let go of the LEDs
+void stopJoining() {
+  joinRun = false;
+  __dmb();
+  while (joinBusy) delay(1);
+}
+
 // The second core: the LED chain is set up here so the title starts at once, whatever the first core is doing
 void setup1() {
   buildMap();
@@ -2185,9 +2309,12 @@ void setup1() {
   SPI1.begin();
 }
 void loop1() {
-  if (!splashRun) { delay(1); return; }
-  runSplash();
-  splashRun = false;
+  if (splashRun) { runSplash(); splashRun = false; }
+  joinBusy = true;
+  __dmb();
+  if (joinRun) runJoining();
+  joinBusy = false;
+  delay(1);
 }
 
 // The Pico's own LED during power-up, changing every second like it does once the clock runs (Justin
@@ -2215,7 +2342,7 @@ void setup() {
   if (apOnce) Serial.println("serial a: skipping the saved WiFi this once");
   bool joined = !apOnce && cfg.ssid[0] && joinWifi();
   while (splashRun) { bootBlink(); delay(5); }   // the title always goes by once, whole
-  if (joined) { startBootQr(); startClock(); }
+  if (joined) { startBootQr(); startClock(); holdBootQr(); }
   else startAccessPoint();
 }
 
@@ -2243,8 +2370,8 @@ void loop() {
     }
   } else {
     MDNS.update();
-    if ((int32_t)(ms - nextOffsetMs) >= 0 && WiFi.status() == WL_CONNECTED) fetchOffset();
-    if (cfg.wxOn && cfg.mode == 0 && timeOk && wxHavePlace() && nowS() >= wxNextS && WiFi.status() == WL_CONNECTED) fetchWeather();
+    if (!bootQrUntilMs && (int32_t)(ms - nextOffsetMs) >= 0 && WiFi.status() == WL_CONNECTED) fetchOffset();
+    if (!bootQrUntilMs && weatherDue()) fetchWeather();
     if (!timeOk && clockSet()) { timeOk = true; swRebase(); }
   }
   bgActive = apMode ? 0 : cfg.bg;
@@ -2258,6 +2385,14 @@ void loop() {
     lastPrint = 0;
   }
   transDown = cfg.mode == 2;                  // countdown digits roll down, see "Digit transitions"
+  if (joinTestUntilMs) {                       // serial j
+    if ((int32_t)(ms - joinTestUntilMs) < 0) return;   // the second core is drawing: nothing else does
+    joinTestUntilMs = 0;
+    stopJoining();
+    transReset();
+    lastPrint = 0;
+    Serial.println("joining text test over");
+  }
   static bool splashWas = false;
   if (splashRun) { splashWas = true; return; }   // the title is going by: nothing else is drawn until it has
   if (splashWas) {

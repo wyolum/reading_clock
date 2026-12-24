@@ -252,7 +252,7 @@ def write_pocket_svg(path):
 
 
 write_pocket_svg(os.path.join(HERE, f'{STAMP}_clock_note_jig_pocket.svg'))
-md = open(NOTE).read()
+md = re.sub(r'(?m)^\s*!\[.*\n', '', open(NOTE).read())     # pictures have their own tile (2026-12-24_build_qr_card.py)
 missing = sorted({ch for ch in clean(re.sub(r'[#|\n]', ' ', md)) if ch not in G})
 if missing:
     raise SystemExit(f'ERROR: the font has no shape for {missing}')
